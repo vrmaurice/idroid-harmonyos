@@ -23,6 +23,11 @@
          front: asked at the first start, never in the background. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- The Mac dev link's updates (DevLink): installed by the app, each confirmed by the user. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- And to open again once an update from it is installed (from the background, which
+         Android allows an app the user lets display over other apps). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:label="iDroid"
@@ -108,5 +113,13 @@
                 <data android:mimeType="application/vnd.iphone" />
             </intent-filter>
         </activity>
+        <!-- The Mac dev link's probe (Probe.java): a process of the app's own, not a forked one. -->
+        <service android:name=".Probe$Slot" android:process=":slot" android:exported="false" />
+        <!-- The Mac dev link's updates: iDroid opens again after one is installed. -->
+        <receiver android:name=".DevLink$Updated" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

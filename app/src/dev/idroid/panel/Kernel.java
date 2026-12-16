@@ -152,6 +152,12 @@ final class Kernel {
             cmd.add("--panel-port");
             cmd.add(String.valueOf(port));
         }
+        if (Setup.phantom(c) == Setup.Phantom.CONSTRAINED && !extra.contains("--max-procs")) {
+            cmd.add("--max-procs");
+            // 27 (29 at most) even without a GPU host: a HarmonyOS phone (VDE-AL10) SIGKILLed
+            // launchd 23 s into a boot at 31 live processes.
+            cmd.add(String.valueOf(dev.idroid.panel.compat.HostCapabilities.CONSTRAINED_MAX_PROCS));
+        }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
@@ -160,11 +166,17 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
+        File logFile = new File(home, "ikernel.log");
+        if (logFile.isFile() && logFile.length() > 0) {
+            File prev = new File(home, "ikernel.prev.log");
+            prev.delete();
+            logFile.renameTo(prev);
+        }
         try {
             process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
+                    .redirectOutput(logFile)
                     .start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
@@ -220,6 +232,25 @@ final class Kernel {
     static boolean ended() {
         Process p = process;  // one read: a device switch clears the field meanwhile
         return p != null && !p.isAlive();
+    }
+
+    /** Human-readable exit status/signal of the last ended launchd process, or null if still alive. */
+    static String exitStatus() {
+        Process p = process;
+        if (p == null || p.isAlive()) return null;
+        try {
+            int code = p.exitValue();
+            if (code > 128 && code < 192) {
+                int sig = code - 128;
+                String name = sig == 9 ? "SIGKILL" : sig == 11 ? "SIGSEGV" : sig == 6 ? "SIGABRT"
+                        : sig == 4 ? "SIGILL" : sig == 7 ? "SIGBUS" : sig == 31 ? "SIGSYS"
+                        : sig == 15 ? "SIGTERM" : ("SIG" + sig);
+                return "exit " + code + " (" + name + ")";
+            }
+            return "exit " + code;
+        } catch (IllegalThreadStateException e) {
+            return null;
+        }
     }
 
     /**
@@ -441,7 +472,10 @@ final class Kernel {
                 int status = p.exitValue();
                 if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
                 else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
-                else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
+                else {
+                    Log.e(TAG, "iOS pid 1 ended unexpectedly: status=" + status);
+                    return;  // killed, crashed, or stopped by the app: the boot watcher's to report
+                }
                 ++generation;  // this boot's end is no failure
                 Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
             }

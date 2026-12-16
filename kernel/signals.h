@@ -58,6 +58,13 @@ struct ThreadHost {
   // fast_q, and thread_get_state reads both for flavor 17 (ARM_NEON_STATE64).
   uint32_t fast_fpsr;
   uint32_t fast_fpcr;
+  // Process swapping (freeze_threads): a freeze asks this thread's blocking call to end
+  // (swap_abort), and the call went back to its start to be made again (swap_rewound);
+  // swap_frozen: the freeze holds one of suspend_count.
+  uint8_t swap_abort;
+  uint8_t swap_rewound;
+  uint8_t swap_frozen;
+  uint8_t _swap_pad;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -97,6 +104,32 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // call's guest registers and stops where the call returns to guest code, so it never stops
 // inside the kernel holding a lock.
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
+
+// Process swapping, phase 1 (docs/process-swapping-plan.md): stops every guest thread of
+// this process where a swap could take it, as Mach thread_suspend does, except that a
+// thread blocked in a call gets the call ended (kSwapSignal) and rewound to its start
+// (trap.cpp), so that it stands with nothing but guest registers and makes the call again
+// once thawed. A call that cannot be rewound keeps the thread from stopping: after
+// `timeout_ns` the freeze fails and names it. thaw_threads lets every thread go.
+inline constexpr int kSwapSignal = 61;   // ends a blocking call for a freeze (no SA_RESTART)
+inline constexpr int kDrillSignal = 62;  // kill -62 PID from outside: freeze, wait, thaw
+struct FreezeResult {
+  bool ok;
+  int threads;   // guest threads
+  int rewound;   // stopped in a blocking call rewound to its start
+  int dormant;   // idle workqueue threads and a parked main thread (no guest state to keep)
+  int returned;  // stopped where a call returned (it finished on its own) or in guest code
+  int blocker_tid;       // when not ok: a thread that did not stop
+  long long blocker_call;  // and the call it was in (x16; 0 when in guest code)
+  long long took_ns;
+};
+FreezeResult freeze_threads(long long timeout_ns);
+void thaw_threads();
+// In a blocking wait: whether a freeze wants the call ended (the wait then returns as
+// interrupted: MACH_RCV_INTERRUPTED, KERN_ABORTED or EINTR).
+bool swap_abort_requested();
+// The process's drill thread, which answers kDrillSignal (started once per process).
+void start_swap_drill();
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into

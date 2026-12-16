@@ -12,6 +12,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "compat/host_caps.h"
 #include "darwin.h"
 #include "identity.h"
 #include "loader.h"
@@ -48,7 +49,7 @@ struct Entry {
   Getter get;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+int ncpu() { return commpage::ncpu(); }
 int hwcap(unsigned long bit) { return (getauxval(AT_HWCAP) & bit) != 0 ? 1 : 0; }
 int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0; }
 int64_t memsize() {
@@ -193,7 +194,7 @@ const Entry kEntries[] = {
     {"hw.optional.arm.FEAT_BTI", {0}, [] { return i32(hwcap2(HWCAP2_BTI)); }},
     {"hw.optional.arm.FEAT_SME", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
-    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(hwcap(HWCAP_PACA)); }},
+    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(compat::caps().need_strip_pauth() ? 0 : 1); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
     {"vm.memory_pressure", {0}, [] { return i32(proc::memorystatus_level() < 25 ? 1 : 0); }},
     {"kern.memorystatus_vm_pressure_level", {0}, [] {

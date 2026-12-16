@@ -49,6 +49,8 @@ public final class MainActivity extends Activity {
     private final ReturnKey returnKey = new ReturnKey();
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
+    private View bootLogsButton;  // the boot screen's buttons (Settings, Share logs), shown and hidden together
+    private volatile boolean sharingBootLogs;  // the Logs button and the Mac dev link (another thread)
 
     /** The watch's case around its panel, with the Digital Crown and the side button (WatchCase). */
     private WatchCase watchCase;
@@ -132,6 +134,8 @@ public final class MainActivity extends Activity {
             return;
         }
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
+        DevLink.start(this, this::sendLogsToMac);  // off unless a Mac dev link is set
+        if (DevLink.host(this) != null) DevLink.askToReopen(this);
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         if (Device.current(this).ios()) WifiLink.start(this);
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
@@ -408,6 +412,27 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         root.setBackgroundColor(0xff000000);
         root.addView(panel);
+        // Settings beside the logs: where the launcher's long press offers no shortcut (HarmonyOS's
+        // AnCo), the boot screen is the only way into them while iOS has not come up.
+        android.widget.LinearLayout bootButtons = new android.widget.LinearLayout(this);
+        bootButtons.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        android.widget.Button settingsButton = makeBootButton(getString(R.string.settings_title),
+                v -> startActivity(new android.content.Intent(this, SettingsActivity.class)));
+        android.widget.LinearLayout.LayoutParams gap = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        gap.rightMargin = (int) (8 * getResources().getDisplayMetrics().density);
+        bootButtons.addView(settingsButton, gap);
+        bootButtons.addView(makeBootLogsButton());
+        bootButtons.setVisibility(View.GONE);
+        bootLogsButton = bootButtons;
+        android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.END);
+        float dens = getResources().getDisplayMetrics().density;
+        lp.topMargin = (int) (48 * dens);
+        lp.rightMargin = (int) (16 * dens);
+        root.addView(bootLogsButton, lp);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets nav = keepsNavigationBar()
                     ? insets.getInsets(WindowInsets.Type.navigationBars()) : android.graphics.Insets.NONE;
@@ -727,22 +752,208 @@ public final class MainActivity extends Activity {
      * started for five minutes and, when it ends, says so with the log's last word on it
      * (Kernel.why: the guest process and its signal, launchd's status).
      */
+    private android.widget.Button makeBootLogsButton() {
+        return makeBootButton(getString(R.string.settings_logs), v -> shareBootLogs());
+    }
+
+    private android.widget.Button makeBootButton(String text, View.OnClickListener click) {
+        android.widget.Button b = new android.widget.Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(0xff3ddc84);
+        b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+        float d = getResources().getDisplayMetrics().density;
+        b.setPadding((int) (16 * d), (int) (8 * d), (int) (16 * d), (int) (8 * d));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xcc1a1f1c);
+        bg.setCornerRadius(18 * d);
+        bg.setStroke((int) Math.max(1, d), 0x663ddc84);
+        b.setBackground(bg);
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    private void shareBootLogs() {
+        if (sharingBootLogs) return;
+        sharingBootLogs = true;
+        android.widget.Toast.makeText(this, R.string.logs_collecting, android.widget.Toast.LENGTH_SHORT).show();
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            java.io.File zip = null;
+            String error = null;
+            long t0 = android.os.SystemClock.uptimeMillis();
+            try {
+                zip = LogShare.collect(app);
+                android.util.Log.i("iDroid", "boot logs: collected " + zip + " (" + zip.length() + " bytes) in "
+                        + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
+                DevLink.uploadLogs(app, zip);  // and to the Mac, where its link is set
+            } catch (java.io.IOException | RuntimeException e) {
+                error = String.valueOf(e.getMessage());
+                android.util.Log.e("iDroid", "boot logs: collecting failed", e);
+            }
+            final java.io.File z = zip;
+            final String err = error;
+            runOnUiThread(() -> {
+                sharingBootLogs = false;
+                // Said, not dropped: a share sheet that never comes otherwise looks like a hang.
+                if (isFinishing() || isDestroyed()) {
+                    android.util.Log.w("iDroid", "boot logs: the activity went away before the share sheet");
+                    android.widget.Toast.makeText(app, getString(R.string.logs_failed, "activity closed"),
+                            android.widget.Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if (z == null) {
+                    android.widget.Toast.makeText(this, getString(R.string.logs_failed, err),
+                            android.widget.Toast.LENGTH_LONG).show();
+                    return;
+                }
+                try {
+                    LogShare.share(this, z);
+                    android.util.Log.i("iDroid", "boot logs: share sheet asked for");
+                } catch (RuntimeException e) {
+                    android.util.Log.e("iDroid", "boot logs: share sheet failed", e);
+                    android.widget.Toast.makeText(this, getString(R.string.logs_failed, String.valueOf(e.getMessage())),
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "boot-logs").start();
+    }
+
+    /** The Mac dev link asked for logs: collected (with the guests' stacks) and sent, no share sheet. */
+    private void sendLogsToMac() {
+        if (sharingBootLogs) return;
+        sharingBootLogs = true;
+        try {
+            java.io.File zip = LogShare.collect(getApplicationContext());
+            boolean sent = DevLink.uploadLogs(getApplicationContext(), zip);
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed())
+                    android.widget.Toast.makeText(this, sent ? "Logs sent to the Mac" : "Could not send the logs to the Mac",
+                            android.widget.Toast.LENGTH_SHORT).show();
+            });
+        } catch (java.io.IOException | RuntimeException e) {
+            android.util.Log.e("iDroid", "devlink: collecting failed", e);
+        } finally {
+            sharingBootLogs = false;
+        }
+    }
+
+    private static int countIkernelProcs() {
+        java.io.File[] entries = new java.io.File("/proc").listFiles();
+        if (entries == null) return 0;
+        int uid = android.os.Process.myUid();
+        int self = android.os.Process.myPid();
+        int n = 0;
+        for (java.io.File e : entries) {
+            int pid;
+            try { pid = Integer.parseInt(e.getName()); }
+            catch (NumberFormatException x) { continue; }
+            if (pid == self) continue;
+            try {
+                if (android.system.Os.stat(e.getPath()).st_uid != uid) continue;
+                String exe = android.system.Os.readlink("/proc/" + pid + "/exe");
+                if (exe.endsWith("/libikernel.so")) ++n;
+            } catch (android.system.ErrnoException ignored) { }
+        }
+        return n;
+    }
+
+    private static String tailLogLines(java.io.File log, int maxLines) {
+        if (!log.isFile()) return "(waiting for ikernel.log...)";
+        try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(log, "r")) {
+            long len = f.length();
+            if (len <= 0) return "(ikernel.log empty)";
+            int read = (int) Math.min(len, 4096L);
+            f.seek(len - read);
+            byte[] b = new byte[read];
+            f.readFully(b);
+            String[] lines = new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n");
+            java.util.ArrayList<String> kept = new java.util.ArrayList<>(maxLines);
+            for (int i = lines.length - 1; i >= 0 && kept.size() < maxLines; i--) {
+                String s = lines[i].trim();
+                if (!s.isEmpty()) kept.add(s);
+            }
+            java.util.Collections.reverse(kept);
+            StringBuilder out = new StringBuilder();
+            for (int i = 0; i < kept.size(); i++) {
+                if (i > 0) out.append('\n');
+                out.append(kept.get(i));
+            }
+            return out.toString();
+        } catch (java.io.IOException e) {
+            return "(cannot read ikernel.log)";
+        }
+    }
+
     private void watchBoot(android.content.Context app) {
         final int boot = Kernel.generation();  // this boot's: another one's end is not this one's
         // A watcher of an earlier boot may still be alive (its report is dropped by Kernel.report):
         // that is not a reason to leave this boot unwatched.
         if (bootWatch != null && bootWatch.isAlive() && bootWatched == boot) return;
         bootWatched = boot;
+        final long started = android.os.SystemClock.uptimeMillis();
+        final java.io.File logFile = new java.io.File(Kernel.home(app), "ikernel.log");
+        runOnUiThread(() -> {
+            if (bootLogsButton != null) bootLogsButton.setVisibility(View.VISIBLE);
+        });
         bootWatch = new Thread(() -> {
-            for (int i = 0; i < 150; i++) {
-                android.os.SystemClock.sleep(2000);
+            for (int i = 0; i < 600; i++) {
+                if (Kernel.generation() != boot) return;
+                boolean showing = panel.isShowingGuest();
+                if (showing) {
+                    // iOS draws the Apple logo itself, so its first frame is no sign the boot got
+                    // anywhere: a boot stuck at the logo still wants its logs. The button goes
+                    // when iOS's screen is touched (someone is using it), and comes back after
+                    // 20 s without a touch while this boot is watched, in case that was the logo.
+                    long touched = panel.lastGuestTouch();
+                    boolean inUse = touched > 0 && android.os.SystemClock.uptimeMillis() - touched < 20_000;
+                    runOnUiThread(() -> {
+                        if (bootLogsButton == null) return;
+                        int want = inUse ? View.GONE : View.VISIBLE;
+                        if (bootLogsButton.getVisibility() != want) {
+                            bootLogsButton.setVisibility(want);
+                            if (want == View.VISIBLE) bootLogsButton.bringToFront();
+                        }
+                    });
+                } else {
+                    long sec = Math.max(0, (android.os.SystemClock.uptimeMillis() - started) / 1000L);
+                    int procs = countIkernelProcs();
+                    long bytes = logFile.isFile() ? logFile.length() : 0L;
+                    String summary = String.format(java.util.Locale.ROOT,
+                            "%d:%02d  ·  %d iOS procs  ·  log %s",
+                            sec / 60, sec % 60, procs, Setup.bytes(bytes));
+                    String tail = tailLogLines(logFile, 8);
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) panel.setBootActivity(summary, tail);
+                    });
+                }
+                android.os.SystemClock.sleep(1000);
                 if (!Kernel.ended()) continue;
                 Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
                 String why = Kernel.why(app);
-                Kernel.report(boot, () -> panel.showFailure(  // unless a later boot took over
-                        Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                        why != null ? why : app.getString(R.string.status_failed_detail)));
+                String exitSt = Kernel.exitStatus();
+                String detail = why != null ? (exitSt != null ? exitSt + " · " + why : why)
+                        : (exitSt != null ? "launchd " + exitSt : app.getString(R.string.status_failed_detail));
+                String tail = tailLogLines(logFile, 10);
+                Kernel.report(boot, () -> runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    panel.setBootActivity("Boot stopped" + (exitSt != null ? " (" + exitSt + ")" : ""), tail);
+                    panel.showFailure(  // unless a later boot took over
+                            Device.current(app).words(app.getString(R.string.status_failed)).toString(),
+                            detail);
+                    if (bootLogsButton != null) {
+                        bootLogsButton.setVisibility(View.VISIBLE);
+                        bootLogsButton.bringToFront();
+                    }
+                }));
                 return;
+            }
+            // The watch is over and the boot still runs: leave the button only if iOS was never
+            // touched (most likely still stuck at the logo).
+            if (Kernel.generation() == boot && panel.lastGuestTouch() > 0) {
+                runOnUiThread(() -> {
+                    if (bootLogsButton != null) bootLogsButton.setVisibility(View.GONE);
+                });
             }
         }, "boot-watch");
         bootWatch.start();

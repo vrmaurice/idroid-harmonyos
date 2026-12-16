@@ -51,6 +51,70 @@ const char* mach_name(int n) {
   return "?";
 }
 
+// Process swapping (signals.h, freeze_threads): a blocking call that a freeze ended goes
+// back to its start, so that the thread stands as if about to make it and makes it again
+// once thawed. What the call had done before it blocked comes out of the registers it is
+// made again with: a mach_msg's send, a semaphore_wait_signal's signal, a kevent's changes.
+// pc - 4 is the trap instruction on every way in (svc, UDF and fast svc), as for restarts.
+static bool rewind_mach(Ctx& c, int n, uint64_t kr) {
+  uint64_t* x = c.x();
+  constexpr uint64_t kRcvInterrupted = 0x10004005, kAborted = 14;
+  switch (n) {
+    case gen::M_mach_msg_trap:
+    case gen::M_mach_msg2_trap:
+      if (kr != kRcvInterrupted) return false;
+      x[1] &= ~1ull;  // MACH_SEND_MSG / MACH64_SEND_MSG: sent already
+      break;
+    case gen::M_semaphore_wait_trap:
+    case gen::M_semaphore_timedwait_trap:
+    case gen::M_mach_wait_until_trap:  // an absolute deadline
+      if (kr != kAborted) return false;
+      break;
+    case gen::M_semaphore_wait_signal_trap:  // (wait, signal): signalled already
+      if (kr != kAborted) return false;
+      x[16] = static_cast<uint64_t>(-static_cast<int64_t>(gen::M_semaphore_wait_trap));
+      break;
+    case gen::M_semaphore_timedwait_signal_trap:  // (wait, signal, sec, nsec) -> (wait, sec, nsec)
+      if (kr != kAborted) return false;
+      x[16] = static_cast<uint64_t>(-static_cast<int64_t>(gen::M_semaphore_timedwait_trap));
+      x[1] = x[2];
+      x[2] = x[3];
+      break;
+    default:
+      return false;
+  }
+  c.uc->uc_mcontext.pc -= 4;
+  c.th->swap_rewound = 1;
+  return true;
+}
+
+static bool rewind_bsd(Ctx& c, int n, bool indirect) {
+  uint64_t* x = c.x();
+  const int arg = indirect ? 1 : 0;  // syscall(n, ...): the arguments start at x1
+  switch (n) {
+    case gen::B_read: case gen::B_read_nocancel:
+    case gen::B_readv: case gen::B_readv_nocancel:
+    case gen::B_pread: case gen::B_pread_nocancel:
+    case gen::B_recvfrom: case gen::B_recvfrom_nocancel:
+    case gen::B_recvmsg: case gen::B_recvmsg_nocancel:
+    case gen::B_accept: case gen::B_accept_nocancel:
+    case gen::B_select: case gen::B_select_nocancel:
+    case gen::B_poll: case gen::B_poll_nocancel:
+    case gen::B_wait4: case gen::B_wait4_nocancel:
+    case gen::B_ulock_wait: case gen::B_ulock_wait2:
+    case gen::B_sigsuspend: case gen::B_sigsuspend_nocancel:  // dispatch_main's main thread
+      break;
+    case gen::B_kevent: case gen::B_kevent64: case gen::B_kevent_qos: case gen::B_kevent_id:
+      x[arg + 2] = 0;  // nchanges: applied already
+      break;
+    default:
+      return false;
+  }
+  c.uc->uc_mcontext.pc -= 4;
+  c.th->swap_rewound = 1;
+  return true;
+}
+
 static void call(ucontext_t* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
@@ -91,6 +155,7 @@ static void call(ucontext_t* uc) {
          (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5]);
     if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
     uint64_t kr = mach(c, n, a);
+    if (__builtin_expect(c.th && c.th->swap_abort, 0) && rewind_mach(c, n, kr)) return;
     ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
          mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
          (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)kr);
@@ -132,6 +197,8 @@ static void call(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
+  if (__builtin_expect(c.th && c.th->swap_abort && r.err == darwin::EINTR_, 0) && rewind_bsd(c, n, orig_x16 == 0))
+    return;
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",

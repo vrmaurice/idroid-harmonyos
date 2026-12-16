@@ -35,12 +35,16 @@ bool is_heap_tag(uint32_t tag);
 inline uint64_t round_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
 inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < guest_hi(); }
+bool overlaps_host_hole(uint64_t a, uint64_t len);
 inline bool range_in_guest(uint64_t a, uint64_t len) {
   uint64_t hi = guest_hi();
-  return a >= kGuestLo && a <= hi && len <= hi - a;
+  return a >= kGuestLo && a <= hi && len <= hi - a && !overlaps_host_hole(a, len);
 }
 
-// Reserves the whole range PROT_NONE. Called once, before anything else maps.
+// Attempts to reserve the whole guest range PROT_NONE, carving around any non-mandatory
+// host mappings (such as [vdso]). Returns false if mandatory guest regions are occupied.
+bool try_reserve_all();
+// Reserves the whole range PROT_NONE (calls fatal() on failure). Called once before mapping.
 void reserve_all();
 
 // Drops every guest mapping and starts over (exec).
@@ -55,6 +59,8 @@ void reset_keeping(const Range* kept, int nkept);
 void set_ro_cache_ranges(const Range* ranges, int nranges);
 void note_ro_cache_write(uint64_t addr, uint64_t len);
 bool ro_cache_dirty();
+// Whether [addr, addr + len) touches the read-only shared cache.
+bool in_ro_cache(uint64_t addr, uint64_t len);
 void clear_ro_cache_dirty();
 
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).

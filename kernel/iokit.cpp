@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "identity.h"
+#include "census.h"
 #include "iokit.h"
 
 #include <sys/mman.h>
@@ -3449,4 +3450,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
 
 void init() { g_latest_motion = shm::make<LatestMotion>(); }
 
+
+// The swap census: IOKit objects this process made (connections are never taken out of
+// g_conns; io_connect in the ipc counts says how many are still named), and HID services.
+void census(Census& c) {
+  const uint64_t made = g_conns.size();
+  long long hid = 0;
+  char classes[512];
+  size_t n = 0;
+  classes[0] = 0;
+  for (uint64_t i = 0; i < made; ++i) {
+    const Connection* conn = g_conns.at(i);
+    if (!conn) continue;
+    if (conn->home_button || conn->report_queue || conn->fast_path) ++hid;
+    const char* cls = conn->node >= 0 && static_cast<size_t>(conn->node) < g_nodes.size()
+                          ? g_nodes[conn->node].cls.c_str() : "?";
+    if (n < sizeof classes) {
+      int w = snprintf(classes + n, sizeof classes - n, "%s%s/%u", n ? "," : "", cls, conn->type);
+      if (w > 0) n += static_cast<size_t>(w);
+    }
+  }
+  c.add("io_conns_made", static_cast<long long>(made));
+  c.add("io_conns_hid", hid);
+  c.add("hid_services", static_cast<long long>(g_hid.size()));
+  if (made) c.text("io_classes", classes);
+}
 }  // namespace idroid::iokit

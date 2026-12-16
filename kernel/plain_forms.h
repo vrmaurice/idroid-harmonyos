@@ -11,6 +11,7 @@ namespace idroid::plain_forms {
 
 struct Lacks {
   bool address_pac, rcpc, cntpct;
+  bool hint_pac = false;
 };
 
 // The plain form of w, which does what ikernel does for it in software where the address keys are
@@ -35,6 +36,13 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
       if (off >= 0) return 0xf9400000u | static_cast<uint32_t>(off / 8) << 10 | regs;
       return off >= -256 ? 0xf8400000u | imm9 | regs : 0;
     }
+  }
+  if (lacks.hint_pac) {
+    // HINT-space PAuth (PACIAZ/PACIASP/PACIBZ/PACIBSP/AUTIAZ/AUTIASP/AUTIBZ/AUTIBSP,
+    // PACIA1716/PACIB1716/AUTIA1716/AUTIB1716, XPACLRI) -> NOP when hardware PAC keys
+    // remain active and cannot be disabled via PR_PAC_SET_ENABLED_KEYS.
+    if ((w & 0xffffff1fu) == 0xd503231fu || (w & 0xffffff3fu) == 0xd503211fu || w == 0xd50320ffu)
+      return 0xd503201fu;
   }
   if (lacks.rcpc && (w & 0x3ffffc00u) == 0x38bfc000u) return 0x08dffc00u | (w & 0xc00003ffu);  // LDAPR: LDAR
   if (lacks.cntpct && (w & 0xffffffe0u) == 0xd53be020u) return 0xd53be040u | (w & 31u);         // CNTPCT_EL0: CNTVCT_EL0

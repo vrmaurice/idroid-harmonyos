@@ -278,6 +278,11 @@ func install(args []string) error {
 	if err := patchCache(cacheDir); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
 	}
+	if HostOptions().NoHintPac {
+		if err := stripHintPacCache(cacheDir); err != nil {
+			return fmt.Errorf("shared cache hint-pac strip: %w", err)
+		}
+	}
 
 	step("registry")
 	treePath := img(fw.deviceTree)

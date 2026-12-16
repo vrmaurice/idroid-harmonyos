@@ -16,6 +16,7 @@
 #include <cstring>
 #include <new>
 
+#include "compat/host_caps.h"
 #include "lock.h"
 #include "log.h"
 #include "plain_forms.h"
@@ -24,7 +25,7 @@
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
+bool g_jscvt, g_address_pac, g_hint_pac, g_generic_pac, g_rcpc, g_sha3;
 std::atomic<bool> g_cntpct{false};
 std::array<uint64_t, 2> g_generic_key;
 
@@ -136,7 +137,7 @@ plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {
-  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed), g_hint_pac};
 }
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
@@ -185,7 +186,17 @@ bool address_pac(mcontext_t& m, uint32_t insn) {
   const uint32_t unary = insn & 0xffffffe0u;
   if (op == 0xdac10000u || (op == 0xdac12000u && ((insn >> 5) & 31) == 31) ||
       unary == 0xdac143e0u || unary == 0xdac147e0u) {
+    if (g_hint_pac && (insn & 31) != 31) m.regs[insn & 31] &= 0x0000007FFFFFFFFFull;
     m.pc += 4;  // PAC/AUT, their zero-modifier variants, and XPAC.
+    return true;
+  }
+  if (g_hint_pac &&
+      ((insn & 0xffffff1fu) == 0xd503231fu || (insn & 0xffffff3fu) == 0xd503211fu || insn == 0xd50320ffu)) {
+    // FEAT_FPAC trap on HINT-space AUTIASP/AUTIBSP/AUTIAZ/AUTIBZ/AUTIA1716/AUTIB1716
+    // (e.g., in unmodified libcorecrypto): strip any PAC bits and advance.
+    if ((insn & 0xffffff3fu) == 0xd503211fu) m.regs[17] &= 0x0000007FFFFFFFFFull;
+    else m.regs[30] &= 0x0000007FFFFFFFFFull;
+    m.pc += 4;
     return true;
   }
 
@@ -196,7 +207,7 @@ bool address_pac(mcontext_t& m, uint32_t insn) {
   if (reg_branch || ret) {
     const unsigned reg = ret ? 30 : (insn >> 5) & 31;
     if (reg == 31) return false;
-    const uint64_t target = m.regs[reg];
+    const uint64_t target = g_hint_pac ? (m.regs[reg] & 0x0000007FFFFFFFFFull) : m.regs[reg];
     if ((target & 3) || !vm::range_in_guest(target, 4)) return false;
     if (!ret && (insn & (1u << 21))) m.regs[30] = m.pc + 4;
     m.pc = target;
@@ -210,7 +221,8 @@ bool address_pac(mcontext_t& m, uint32_t insn) {
   if (write_back && rn == rt && rn != 31) return false;
   if (rn == 31 && (m.sp & 15)) return false;
   const int imm = static_cast<int>((insn >> 12) & 0x1ff) - static_cast<int>((insn >> 13) & 0x200);
-  const uint64_t addr = (rn == 31 ? m.sp : m.regs[rn]) + imm * 8;
+  const uint64_t base = (rn == 31 ? m.sp : (g_hint_pac ? (m.regs[rn] & 0x0000007FFFFFFFFFull) : m.regs[rn]));
+  const uint64_t addr = base + imm * 8;
   uint64_t value;
   if (!vm::range_in_guest(addr, sizeof value)) return false;
   iovec local{&value, sizeof value};
@@ -301,7 +313,8 @@ bool sha3(mcontext_t& m, uint32_t insn) {
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
-  g_address_pac = !(hwcap & HWCAP_PACA);
+  g_address_pac = compat::caps().need_strip_pauth();
+  g_hint_pac = compat::caps().need_strip_hint_pauth();
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);

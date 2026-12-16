@@ -227,8 +227,12 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       memset(reinterpret_cast<void*>(buf), 0, kSizes[flavor]);
       return Sys::ok();
     }
+    case 8: {  // DIRTYCONTROL (proc_track_dirty, proc_set_dirty, proc_get_dirty, proc_clear_dirty)
+      int32_t retval = 0;
+      if (int e = proc::dirty_control(pid ? pid : self, flavor, a[3], &retval)) return Sys::fail(e);
+      return Sys::ok(static_cast<uint64_t>(static_cast<uint32_t>(retval)));
+    }
     case 5:   // SETCONTROL
-    case 8:   // DIRTYCONTROL
     case 0xf: // SET_DYLD_IMAGES
     case 0xe: // UDATA_INFO
       return Sys::ok();

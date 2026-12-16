@@ -21,6 +21,7 @@ add_executable(ikernel
   kernel/path.cpp
   kernel/identity.cpp
   kernel/signals.cpp
+  kernel/swap_census.cpp
   kernel/isa_compat.cpp
   kernel/entry.S
   kernel/trap.cpp
@@ -52,6 +53,12 @@ add_executable(ikernel
   kernel/hostlink.cpp
   kernel/threads.cpp
   kernel/kevent.cpp
+  kernel/compat/host_caps.cpp
+  kernel/compat/host_probe.cpp
+  kernel/compat/scudo_mmap_wrap.cpp
 )
 target_include_directories(ikernel PRIVATE kernel)
-target_link_options(ikernel PRIVATE -static)
+# Link above kGuestHiMac (192 GiB) and well below the 39-bit ARM64 VA ceiling (512 GiB),
+# and wrap mmap/mmap64 so Bionic's Scudo 8.25 GiB primary_reserve is placed above 288 GiB
+# instead of bottom-up at 0x10000 overlapping the guest range [4 GiB, 192 GiB).
+target_link_options(ikernel PRIVATE -static -Wl,--image-base=0x4000000000 -Wl,--wrap=mmap -Wl,--wrap=mmap64)

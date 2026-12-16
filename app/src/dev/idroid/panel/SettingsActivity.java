@@ -360,6 +360,17 @@ public final class SettingsActivity extends Activity {
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         g = group(getString(R.string.settings_developer_diagnostics));
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
+        row(g, "Host compatibility probe", "Verify kernel, ISA, seccomp, VM, and IPC capabilities",
+                v -> dev.idroid.panel.compat.HostProbe.showDialog(this));
+        // The Mac dev link (DevLink): on HarmonyOS, the only way in from a computer.
+        String devlink = DevLink.host(this);
+        TextView[] devlinkDetail = new TextView[1];
+        devlinkDetail[0] = row(g, "Mac dev link",
+                devlink != null ? devlink : "Off: updates and logs over the network (scripts/devlink.py)",
+                v -> DevLink.edit(this, () -> {
+                    String h = DevLink.host(this);
+                    devlinkDetail[0].setText(h != null ? h : "Off");
+                }));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())
             row(g, getString(R.string.crashes_title), getString(R.string.crashes_detail), v -> showCrashes());
@@ -1186,6 +1197,7 @@ public final class SettingsActivity extends Activity {
             String error = null;
             try {
                 zip = LogShare.collect(app);
+                DevLink.uploadLogs(app, zip);  // and to the Mac, where its link is set
             } catch (IOException | RuntimeException e) {
                 error = String.valueOf(e.getMessage());
             }
@@ -1224,7 +1236,7 @@ public final class SettingsActivity extends Activity {
         s.append("- ROM: ").append(Build.DISPLAY).append('\n');
         s.append("- Kernel: ").append(Setup.kernelRelease()).append('\n');
         s.append("- Memory: ").append(Setup.bytes(Setup.totalMemory(c))).append('\n');
-        Setup.CpuCheck cpu = Setup.checkCpu();
+        Setup.CpuCheck cpu = Setup.checkCpu(c);
         String missing = cpu.missingRequired;
         s.append("- CPU: ").append(missing == null ? "ok" : missing.isEmpty() ? "not arm64" : "missing " + missing)
                 .append(cpu.emulated == null ? "" : ", in software: " + cpu.emulated).append('\n');

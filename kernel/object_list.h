@@ -32,6 +32,8 @@ class ObjectList {
     const Place p = place(i);
     return &blocks_[p.block][p.at];
   }
+  // How many have been made.
+  uint64_t size() const { return size_.load(std::memory_order_acquire); }
   // In a fork's child: the lock may be held by a thread that is not here. What that thread was
   // adding has no number yet.
   void reset_after_fork() { new (&lock_) Lock(); }

@@ -16,6 +16,7 @@
 
 #include <mutex>
 
+#include "compat/host_caps.h"
 #include "identity.h"
 #include "log.h"
 #include "memobj.h"
@@ -36,6 +37,13 @@ Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 uint64_t g_ro_lo = 0, g_ro_hi = 0;
 std::atomic<bool> g_ro_dirty{false};
+
+// Non-mandatory host mappings (such as [vdso]) that reside inside [kGuestLo, g_guest_hi)
+// on some kernels (e.g. HarmonyOS NEXT). Kept out of the guest allocator and never
+// overwritten by reset/reset_keeping/release.
+constexpr int kMaxHostHoles = 16;
+Range g_host_holes[kMaxHostHoles];
+int g_nhost_holes = 0;
 
 bool overlaps_ro_cache(uint64_t addr, uint64_t len) {
   int n = g_nro_ranges;
@@ -168,27 +176,154 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
   }
 }
 
+void mark_host_holes_used() {
+  for (int i = 0; i < g_nhost_holes; ++i) {
+    set_range((g_host_holes[i].lo - kGuestLo) / kPage,
+              (g_host_holes[i].hi - g_host_holes[i].lo) / kPage, true);
+  }
+}
+
+void reset_span_skip_holes(uint64_t lo, uint64_t hi) {
+  uint64_t cur = lo;
+  for (int i = 0; i < g_nhost_holes; ++i) {
+    const auto& h = g_host_holes[i];
+    if (h.hi <= cur) continue;
+    if (h.lo >= hi) break;
+    if (h.lo > cur) {
+      if (any_used(cur, h.lo)) {
+        mmap(reinterpret_cast<void*>(cur), h.lo - cur, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+      }
+      clear_outside_nesting(cur, h.lo);
+    }
+    cur = h.hi < hi ? h.hi : hi;
+  }
+  if (cur < hi) {
+    if (any_used(cur, hi)) {
+      mmap(reinterpret_cast<void*>(cur), hi - cur, PROT_NONE,
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    }
+    clear_outside_nesting(cur, hi);
+  }
+}
+
 }  // namespace
 
-void reserve_all() {
+bool in_ro_cache(uint64_t addr, uint64_t len) { return overlaps_ro_cache(addr, len); }
+
+bool overlaps_host_hole(uint64_t a, uint64_t len) {
+  if (!g_nhost_holes) return false;
+  const uint64_t end = len ? a + len : a + 1;
+  for (int i = 0; i < g_nhost_holes; ++i) {
+    if (a < g_host_holes[i].hi && end > g_host_holes[i].lo) return true;
+  }
+  return false;
+}
+
+bool try_reserve_all() {
   if (identity::mac()) g_guest_hi = kGuestHiMac;
+  g_nhost_holes = 0;
   void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-  if (r != reinterpret_cast<void*>(kGuestLo))
+  if (r == reinterpret_cast<void*>(kGuestLo)) {
+    set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+    memobj::bump_maps_gen();
+    return true;
+  }
+
+  // Single contiguous reservation collided with an existing host mapping (e.g., [vdso]
+  // placed inside [kGuestLo, g_guest_hi) on HarmonyOS NEXT). Inspect /proc/self/maps and
+  // carve around any non-mandatory holes, failing if a mandatory fixed iOS region is taken.
+  FILE* f = fopen("/proc/self/maps", "r");
+  if (!f) return false;
+  Range holes[kMaxHostHoles];
+  int nholes = 0;
+  bool overflow = false;
+  char line[512];
+  while (fgets(line, sizeof line, f)) {
+    unsigned long long lo = 0, hi = 0;
+    if (sscanf(line, "%llx-%llx", &lo, &hi) != 2) continue;
+    if (hi <= kGuestLo || lo >= g_guest_hi) continue;
+    uint64_t hlo = round_down(lo < kGuestLo ? kGuestLo : lo);
+    uint64_t hhi = round_up(hi > g_guest_hi ? g_guest_hi : hi);
+    // Reject collisions with mandatory fixed guest ranges: executable/stack/shared cache
+    // [kGuestLo, kAllocHint) or commpages [kNestingStart, kNestingEnd).
+    if ((hlo < kAllocHint && hhi > kGuestLo) ||
+        (hlo < kNestingEnd && hhi > kNestingStart)) {
+      fclose(f);
+      return false;
+    }
+    if (nholes > 0 && hlo <= holes[nholes - 1].hi) {
+      if (hhi > holes[nholes - 1].hi) holes[nholes - 1].hi = hhi;
+    } else if (nholes < kMaxHostHoles) {
+      holes[nholes++] = {hlo, hhi};
+    } else {
+      overflow = true;
+      break;
+    }
+  }
+  fclose(f);
+  if (overflow || nholes == 0) return false;
+
+  Range reserved[kMaxHostHoles + 1];
+  int nres = 0;
+  uint64_t cur = kGuestLo;
+  for (int i = 0; i <= nholes; ++i) {
+    uint64_t end = (i < nholes) ? holes[i].lo : g_guest_hi;
+    if (end > cur) {
+      void* seg = mmap(reinterpret_cast<void*>(cur), end - cur, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+      if (seg != reinterpret_cast<void*>(cur)) {
+        for (int j = 0; j < nres; ++j)
+          munmap(reinterpret_cast<void*>(reserved[j].lo), reserved[j].hi - reserved[j].lo);
+        return false;
+      }
+      reserved[nres++] = {cur, end};
+    }
+    if (i < nholes) cur = holes[i].hi;
+  }
+
+  for (int i = 0; i < nholes; ++i) g_host_holes[i] = holes[i];
+  g_nhost_holes = nholes;
+  set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+  mark_host_holes_used();
+  memobj::bump_maps_gen();
+  for (int i = 0; i < nholes; ++i) {
+    ILOG(kVm, "carved host VA hole %#llx..%#llx inside guest range",
+         static_cast<unsigned long long>(holes[i].lo),
+         static_cast<unsigned long long>(holes[i].hi));
+  }
+  return true;
+}
+
+void reserve_all() {
+  if (!try_reserve_all()) {
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
           (unsigned long long)g_guest_hi, strerror(errno));
-  // Keep the commpage nesting area out of the allocator.
-  set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
-  memobj::bump_maps_gen();
+  }
 }
 
 void reset() {
   memobj::reset_local();
-  mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
-       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-  // (Not memset: untouched pages of the map stay shared with the parent.)
-  clear_outside_nesting(kGuestLo, g_guest_hi);
+  if (g_nhost_holes == 0) {
+    mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
+         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    // (Not memset: untouched pages of the map stay shared with the parent.)
+    clear_outside_nesting(kGuestLo, g_guest_hi);
+  } else {
+    uint64_t cur = kGuestLo;
+    for (int i = 0; i <= g_nhost_holes; ++i) {
+      uint64_t end = (i < g_nhost_holes) ? g_host_holes[i].lo : g_guest_hi;
+      if (end > cur) {
+        mmap(reinterpret_cast<void*>(cur), end - cur, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+        clear_outside_nesting(cur, end);
+      }
+      if (i < g_nhost_holes) cur = g_host_holes[i].hi;
+    }
+  }
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+  mark_host_holes_used();
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
@@ -200,25 +335,18 @@ void reset_keeping(const Range* kept, int nkept) {
   uint64_t cur = kGuestLo;
   for (int i = 0; i < nkept; ++i) {
     if (kept[i].lo > cur) {
-      if (any_used(cur, kept[i].lo)) {
-        mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-      }
-      clear_outside_nesting(cur, kept[i].lo);
+      reset_span_skip_holes(cur, kept[i].lo);
     }
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
   if (cur < g_guest_hi) {
-    if (any_used(cur, g_guest_hi)) {
-      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
-           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-    }
-    clear_outside_nesting(cur, g_guest_hi);
+    reset_span_skip_holes(cur, g_guest_hi);
   }
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+  mark_host_holes_used();
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
   memobj::bump_maps_gen();
@@ -323,6 +451,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
 
 void release(uint64_t addr, uint64_t len) {
   len = round_up(len);
+  if (overlaps_host_hole(addr, len)) return;
   memobj::on_unmap(addr, len);
   note_ro_cache_write(addr, len);
   ILOG(kVm, "release %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
@@ -398,6 +527,26 @@ bool promote_private_exec_anon(void* at, uint64_t addr, uint64_t len, int target
   return true;
 }
 
+void patch_exec_svc_to_udf(uint64_t addr, uint64_t len) {
+  constexpr uint32_t kSvcInsn = 0xD4001001u;
+  constexpr uint32_t kUdf = compat::kSvcTrapUdf;
+  uint8_t page_buf[kPage];
+  for (uint64_t page = addr; page < addr + len; page += kPage) {
+    const auto* w = reinterpret_cast<const uint32_t*>(page);
+    bool found = false;
+    for (size_t i = 0; i < kPage / 4; ++i) {
+      if (w[i] == kSvcInsn) { found = true; break; }
+    }
+    if (!found) continue;
+    memcpy(page_buf, w, kPage);
+    auto* pw = reinterpret_cast<uint32_t*>(page_buf);
+    for (size_t i = 0; i < kPage / 4; ++i) {
+      if (pw[i] == kSvcInsn) pw[i] = kUdf;
+    }
+    write_code(page, page_buf, kPage);
+  }
+}
+
 }  // namespace
 
 int protect(uint64_t a, uint64_t size, int prot) {
@@ -417,20 +566,25 @@ int protect(uint64_t a, uint64_t size, int prot) {
     ~BumpOnExit() { memobj::bump_maps_gen(); }
   } bump;
   void* at = reinterpret_cast<void*>(addr);
+  auto finish_exec = [&]() -> int {
+    if (!compat::caps().has_seccomp_trap && !ro_hit && (prot & PROT_EXEC) && (prot & PROT_READ))
+      patch_exec_svc_to_udf(addr, len);
+    return 0;
+  };
   if (was_exec_ro) {
     // Keep PROT_EXEC intact while a live private dyld_shared_cache code page is made writable
     // so concurrent threads executing in the same 16 KiB page do not fault.
     int rwx = prot | PROT_EXEC;
     if (mprotect(at, len, rwx) == 0 || promote_private_exec_anon(at, addr, len, rwx)) return 0;
   }
-  if (mprotect(at, len, prot) == 0) return 0;
+  if (mprotect(at, len, prot) == 0) return finish_exec();
   // Recover from Android SELinux EACCES (FILE__EXECMOD) when restoring PROT_EXEC on a dirtied
   // private file-backed mapping.
   if (errno == EACCES && (prot & PROT_EXEC) && have_private_reg && len <= (16ull << 20)) {
     if (cur_reg.prot & PROT_READ) {
-      if (promote_private_exec_anon(at, addr, len, prot)) return 0;
+      if (promote_private_exec_anon(at, addr, len, prot)) return finish_exec();
     } else if (mprotect(at, len, PROT_READ) == 0) {
-      if (promote_private_exec_anon(at, addr, len, prot)) return 0;
+      if (promote_private_exec_anon(at, addr, len, prot)) return finish_exec();
       mprotect(at, len, cur_reg.prot);
     }
   }

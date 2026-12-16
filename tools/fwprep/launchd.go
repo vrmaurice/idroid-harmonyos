@@ -396,6 +396,80 @@ var launchdCoreKeepLabels = map[string]bool{
 	"dev.idroid.installd":                      true,
 }
 
+// Daemons demoted from eager launchdCoreKeepLabels when `-constrained-procs` is enabled
+// (for hosts that enforce Android's 32-process phantom limit without Developer Options,
+// such as HarmonyOS NEXT / DroiTong). Their MachServices remain registered so clients that
+// genuinely need them still trigger on-demand startup, while preventing an immediate 30+
+// daemon boot storm from causing Android's PhantomProcessList to SIGKILL launchd.
+var launchdConstrainedDeferLabels = map[string]bool{
+	"com.apple.bluetoothd":              true,
+	"com.apple.wifid":                   true,
+	"com.apple.WirelessRadioManager":    true,
+	"com.apple.PerfPowerServices":       true,
+	"com.apple.seld":                    true,
+	"com.apple.aonsensed":               true,
+	"com.apple.powerexceptionsd":        true,
+	"com.apple.fseventsd":               true,
+	"com.apple.timed":                   true,
+	"com.apple.sntpd":                   true,
+	"com.apple.dhcp6d":                  true,
+	"com.apple.syslogd":                 true,
+	"com.apple.audiomxd":                true,
+	"com.apple.filesystems.apfs_iosd":   true,
+	"com.apple.ClarityBoard":            true,
+	"com.apple.checkerboard":            true,
+	"com.apple.devicerecoveryassistant": true,
+	"com.apple.mDNSResponder.reloaded":  true,
+}
+
+// Background Watch/Duet/Books/Maps/logging/time daemons disabled only under
+// `-constrained-procs` to eliminate repeated on-demand respawn churn against the
+// 32-process host ceiling. Daemons whose clients retry-loop on bootstrap_look_up
+// (bluetoothd, wifid, PerfPowerServices, biometrickitd, audiomxd) are intentionally
+// left enabled on-demand.
+var launchdConstrainedDisabledLabels = []string{
+	"com.apple.nanoregistryd",
+	"com.apple.nanoregistrylaunchd",
+	"com.apple.dasd",
+	"com.apple.BookDataStore",
+	"com.apple.geod",
+	"com.apple.locationd",
+	"com.apple.timed",
+	"com.apple.logd_helper",
+	"com.apple.fseventsd",
+	"com.apple.appprotectiond",
+	"com.apple.cameracaptured",
+	"com.apple.donotdisturbd",
+	"com.apple.liveactivitiesd",
+	"com.apple.mediaremoted",
+	"com.apple.symptomsd-diag",
+	// On-demand daemons whose clients keep asking for them all through boot, which on a
+	// 29-slot host never has room for them: launchd then spends its time on spawns the process
+	// budget turns down (seen: each refused every few seconds for minutes), and SpringBoard
+	// waits on launchd behind them. None is on the Home Screen's path. Not here, though they churn
+	// as much: bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, biometrickitd and
+	// mobileactivationd (see launchdDisabledLabels), mDNSResponder (idroid-dns resolves
+	// through it), accountsd (SpringBoard asks it before the Home Screen) and siriactionsd
+	// (without it every Control widget's extension stops at each boot). Loses, here: the
+	// wallpaper gallery (duetexpertd, which needs mobileassetd), background downloads.
+	"com.apple.mobileassetd",
+	"com.apple.nsurlsessiond",
+	"com.apple.nehelper",
+	"com.apple.localizationswitcherd",
+	"com.apple.audio.AudioConverterService",
+	"com.apple.PerfPowerTelemetryClientRegistrationService",
+	"com.apple.duetexpertd",
+}
+
+const launchdConstrainedStampSuffix = "constrained-v5\n"
+
+func launchdPruneStamp(constrainedProcs bool) string {
+	if constrainedProcs {
+		return launchdPruneVersion + launchdConstrainedStampSuffix
+	}
+	return launchdPruneVersion
+}
+
 func validBinaryPlist(path string) bool {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
@@ -412,10 +486,15 @@ func validBinaryPlist(path string) bool {
 // on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
 // keeping their MachServices intact so they still launch on demand.
 func pruneLaunchdCache(root string) error {
+	return pruneLaunchdCacheFor(root, false)
+}
+
+func pruneLaunchdCacheFor(root string, constrainedProcs bool) error {
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
 	origPath := cachePath + ".orig"
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
+	wantStamp := launchdPruneStamp(constrainedProcs)
 
 	_, cacheErr := os.Stat(cachePath)
 	_, origErr := os.Stat(origPath)
@@ -425,7 +504,7 @@ func pruneLaunchdCache(root string) error {
 	var raw []byte
 	var doc map[string]any
 	if origErr == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion && validBinaryPlist(cachePath) {
+		if b, err := os.ReadFile(stampPath); err == nil && string(b) == wantStamp && validBinaryPlist(cachePath) {
 			return nil
 		}
 		var err error
@@ -456,11 +535,11 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	watch := isWatch(root)
-	pruneLaunchdDocFor(doc, watch)
+	pruneLaunchdDocWithMode(doc, watch, constrainedProcs)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
-		ownJobs(root, lds)
+		ownJobsFor(root, lds, constrainedProcs)
 	}
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
@@ -470,7 +549,7 @@ func pruneLaunchdCache(root string) error {
 	if err := writeFileAtomic(cachePath, out); err != nil {
 		return fmt.Errorf("write launchd.plist: %w", err)
 	}
-	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
+	return writeFileAtomic(stampPath, []byte(wantStamp))
 }
 
 // On a watch the system application is Carousel, and the daemons that keep a phone in
@@ -530,13 +609,20 @@ func disabledLabels(watch bool) []string {
 	return append(out, watchDisabledLabels...)
 }
 
-func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocFor(doc, false) }
+func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWithMode(doc, false, false) }
 
-func pruneLaunchdDocFor(doc map[string]any, watch bool) {
+func pruneLaunchdDocFor(doc map[string]any, watch bool) { pruneLaunchdDocWithMode(doc, watch, false) }
+
+func pruneLaunchdDocWithMode(doc map[string]any, watch, constrainedProcs bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
 		for _, l := range disabledLabels(watch) {
 			disabled[l] = true
+		}
+		if constrainedProcs && !watch {
+			for _, l := range launchdConstrainedDisabledLabels {
+				disabled[l] = true
+			}
 		}
 		for key, rawJob := range lds {
 			job, ok := rawJob.(map[string]any)
@@ -544,7 +630,8 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 				continue
 			}
 			label, _ := job["Label"].(string)
-			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
+			coreKeep := launchdCoreKeepLabels[label] && !(constrainedProcs && launchdConstrainedDeferLabels[label])
+			if coreKeep || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
 				continue
 			}
 			if disabled[label] {
@@ -596,6 +683,10 @@ func locationJob() map[string]any {
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
 func ensureOwnJobs(root string) error {
+	return ensureOwnJobsFor(root, false)
+}
+
+func ensureOwnJobsFor(root string, constrainedProcs bool) error {
 	if isWatch(root) {
 		return nil // iDroid's daemons are built for the phone's system
 	}
@@ -615,7 +706,7 @@ func ensureOwnJobs(root string) error {
 	if !ok {
 		return fmt.Errorf("launchd.plist has no LaunchDaemons")
 	}
-	if !ownJobs(root, lds) {
+	if !ownJobsFor(root, lds, constrainedProcs) {
 		return nil
 	}
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
@@ -632,7 +723,20 @@ func ensureOwnJobs(root string) error {
 // stand-in where its binary is (and mDNSResponder then gives up its service). Says whether
 // anything changed.
 func ownJobs(root string, lds map[string]any) bool {
-	want := installerJob()
+	return ownJobsFor(root, lds, false)
+}
+
+func installerJobFor(constrainedProcs bool) map[string]any {
+	job := installerJob()
+	if constrainedProcs {
+		// Avoid respawn-looping idroid-installd if shed during early boot under the 32-process cap.
+		delete(job, "KeepAlive")
+	}
+	return job
+}
+
+func ownJobsFor(root string, lds map[string]any, constrainedProcs bool) bool {
+	want := installerJobFor(constrainedProcs)
 	changed := !reflect.DeepEqual(lds[installerJobKey], want)
 	lds[installerJobKey] = want
 	mdns, _ := lds[mdnsJobKey].(map[string]any)
@@ -661,13 +765,14 @@ func ownJobs(root string, lds map[string]any) bool {
 	}
 	// The location daemon (guest/location), where the app has put it there: it runs from the
 	// start and is started again unless it ended by itself (an iOS without the interface it
-	// uses).
+	// uses). On 32-process-capped hosts, omit eager idroid-location so neither it nor locationd
+	// consumes 2 slots during early boot.
 	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
-	if err == nil {
+	if err == nil && !constrainedProcs {
 		job := locationJob()
 		changed = changed || !reflect.DeepEqual(lds[locationJobKey], job)
 		lds[locationJobKey] = job
-	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
+	} else if (os.IsNotExist(err) || constrainedProcs) && lds[locationJobKey] != nil {
 		delete(lds, locationJobKey)
 		changed = true
 	}
@@ -677,6 +782,7 @@ func ownJobs(root string, lds map[string]any) bool {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	constrainedProcs := fl.Bool("constrained-procs", false, "defer non-essential eager daemons for 32-process-capped hosts")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -713,7 +819,7 @@ func jobCmd(args []string) error {
 	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root)); err != nil {
 		return err
 	}
-	if err := pruneLaunchdCache(*root); err != nil {
+	if err := pruneLaunchdCacheFor(*root, *constrainedProcs); err != nil {
 		return err
 	}
 	if err := refreshCachePatches(*root); err != nil {
@@ -729,7 +835,7 @@ func jobCmd(args []string) error {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh Wi-Fi service: %v\n", err)
 		}
 	}
-	if err := ensureOwnJobs(*root); err != nil {
+	if err := ensureOwnJobsFor(*root, *constrainedProcs); err != nil {
 		return err
 	}
 	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {

@@ -891,9 +891,10 @@ func applyCodePatches(b []byte) (int, error) {
 
 // Options are the host-dependent parts of the preparation.
 type Options struct {
-	Ldar    bool // LDAPR to LDAR: for a host without RCpc
-	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
-	NoLse2  bool // objc_msgSend checks for an entry read in halves: for a host without LSE2
+	Ldar      bool // LDAPR to LDAR: for a host without RCpc
+	NoPauth   bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
+	NoHintPac bool // HINT-space PAC/AUT/XPACLRI to NOP (post-patch): for active FPAC without PR_PAC_SET_ENABLED_KEYS
+	NoLse2    bool // objc_msgSend checks for an entry read in halves: for a host without LSE2
 	// PACGA to a UDF that ikernel answers: for a host whose cores do not agree on it
 	SoftPacga bool
 }
@@ -903,6 +904,10 @@ type Options struct {
 // defaults, which suit a host with every feature.
 func HostOptions() Options {
 	o := hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+	if !o.NoPauth && !probeAddressPauth() {
+		o.NoPauth = true
+		o.NoHintPac = true
+	}
 	o.SoftPacga = coresDiffer(pacgaByCore())
 	return o
 }
@@ -1002,7 +1007,119 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	if failure != nil {
 		return failure
 	}
-	return saveRestoreFiles(dir)
+	if err := saveRestoreFiles(dir); err != nil {
+		return err
+	}
+	if o.NoHintPac {
+		return stripHintPacCache(dir)
+	}
+	return nil
+}
+
+// isHintPac reports whether w is one of the 13 ARMv8.3 HINT-space pointer authentication
+// instructions (PACIAZ/PACIASP/PACIBZ/PACIBSP/AUTIAZ/AUTIASP/AUTIBZ/AUTIBSP/PACIA1716/
+// PACIB1716/AUTIA1716/AUTIB1716/XPACLRI). These are NOPs on non-PAuth CPUs, but execute
+// actively (and trap with FEAT_FPAC) on CPUs where hardware PAC keys cannot be disabled.
+func isHintPac(w uint32) bool {
+	return w&0xffffff1f == 0xd503231f || w&0xffffff3f == 0xd503211f || w == 0xd50320ff
+}
+
+// stripHintPacCache rewrites HINT-space PAC instructions to NOP across every image in the
+// shared cache (except codeKeep such as libcorecrypto.dylib). Must run AFTER patchCache /
+// saveRestoreFiles so codePatch expectations and SHA-256 sums match the original words.
+func stripHintPacCache(dir string) error {
+	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	if err != nil {
+		return err
+	}
+	var files []string
+	for _, p := range all {
+		if cacheFileName.MatchString(filepath.Base(p)) {
+			files = append(files, p)
+		}
+	}
+	workers := min(runtime.NumCPU(), max(1, len(files)))
+	var failure error
+	var mu sync.Mutex
+	next := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range next {
+				err := mapFile(p, func(b []byte) error {
+					if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+						return nil
+					}
+					plain, err := plainMappings(b)
+					if err != nil {
+						return err
+					}
+					for _, m := range plain {
+						if m.initp&4 == 0 {
+							continue
+						}
+						end := m.foff + m.size
+						for h := m.foff; h+32 <= end; h += 0x1000 {
+							if le.Uint32(b[h:]) != machMagic64 || le.Uint32(b[h+4:]) != cpuTypeArm64 {
+								continue
+							}
+							ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
+							if cmdsEnd > end {
+								continue
+							}
+							var cmds [][3]uint64
+							for ci, lc := uint32(0), h+32; ci < ncmds && lc+8 <= cmdsEnd; ci++ {
+								cmd, size := le.Uint32(b[lc:]), uint64(le.Uint32(b[lc+4:]))
+								if size < 8 || lc+size > cmdsEnd {
+									break
+								}
+								cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
+								lc += size
+							}
+							if codeKeep[installName(b, cmds)] {
+								continue
+							}
+							for _, c := range cmds {
+								lc, size := c[0], c[2]
+								if c[1] != lcSegment64 || size < 72 {
+									continue
+								}
+								nsects := uint64(le.Uint32(b[lc+64:]))
+								for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
+									addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
+									if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
+										continue
+									}
+									from := m.foff + addr - m.addr
+									for off := from; off+4 <= from+ssize; off += 4 {
+										if isHintPac(le.Uint32(b[off:])) {
+											le.PutUint32(b[off:], insnNop)
+										}
+									}
+								}
+							}
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					mu.Lock()
+					if failure == nil {
+						failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for _, p := range files {
+		next <- p
+	}
+	close(next)
+	wg.Wait()
+	return failure
 }
 
 // The standalone cache command knows the UUID before any worker starts. During

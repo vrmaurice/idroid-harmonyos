@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#include "census.h"
 
 #include <asm/sigcontext.h>
 #include <climits>
@@ -29,7 +30,9 @@
 #include <linux/futex.h>
 
 #include "commpage.h"
+#include "compat/host_caps.h"
 #include "darwin.h"
+#include "ipc.h"
 #include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
@@ -74,7 +77,8 @@ static bool is_deliverable_darwin_sig(int dsig) {
 
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
-      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal)
+      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
+      lsig == kSwapSignal || lsig == kDrillSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -87,6 +91,8 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kSwapSignal);
+  sigaddset(&set, kDrillSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -105,9 +111,12 @@ static void dump_signal_mask(int how) {
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kSwapSignal);
+  sigaddset(&set, kDrillSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
+void swap_drill_requested();
 
 namespace {
 
@@ -529,6 +538,17 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 
 }  // namespace
 
+// The swap census: guest signal handlers installed, and this process's guest threads.
+void signals_census(Census& c) {
+  long long handlers = 0, threads = 0;
+  for (const auto& a : g_guest_actions)
+    if (a.handler > 1) ++handlers;
+  for (const auto& t : g_live)
+    if (t.load(std::memory_order_relaxed)) ++threads;
+  c.add("sig_handlers", handlers);
+  c.add("guest_threads", threads);
+}
+
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0) park(th, uc);
 }
@@ -555,6 +575,150 @@ int thread_suspend_port(uint32_t port) {
   __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
   return 5;  // KERN_FAILURE
+}
+
+// ---- process swapping, phase 1: freeze and thaw in place ----------------------------------
+
+namespace {
+
+long long mono_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<long long>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+// A thread with no guest state worth keeping: an idle workqueue thread parked in
+// workq_kernreturn (THREAD_RETURN, KEVENT_RETURN, WORKLOOP_RETURN), which a request
+// restarts with new registers anyway, or a main thread parked in bsdthread_terminate.
+bool dormant(const ucontext_t* in) {
+  const uint64_t num = in->uc_mcontext.regs[16];
+  if (num == 361) return true;  // bsdthread_terminate
+  if (num != 368) return false;  // workq_kernreturn
+  const uint64_t op = in->uc_mcontext.regs[0];
+  return op == 0x4 || op == 0x40 || op == 0x100;
+}
+
+std::atomic<uint32_t> g_drill_req{0};
+pid_t g_drill_pid = 0;
+
+void* drill_main(void*) {
+  for (uint32_t seen = 0;;) {
+    const uint32_t v = g_drill_req.load(std::memory_order_acquire);
+    if (v == seen) {
+      syscall(SYS_futex, reinterpret_cast<int32_t*>(&g_drill_req), FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+      continue;
+    }
+    seen = v;
+    const FreezeResult r = freeze_threads(500LL * 1000 * 1000);
+    if (r.ok) {
+      logf("ikernel: swap drill: pid %d (%s): froze %d threads in %lld ms (%d rewound, %d idle, %d in guest code or "
+           "returned), holding 2 s",
+           proc::self_pid(), g_exe_path, r.threads, r.took_ns / 1000000, r.rewound, r.dormant, r.returned);
+      struct timespec hold = {2, 0};
+      nanosleep(&hold, nullptr);
+    } else {
+      logf("ikernel: swap drill: pid %d (%s): no freeze in %lld ms: thread %d is in %s %lld (of %d threads)",
+           proc::self_pid(), g_exe_path, r.took_ns / 1000000, r.blocker_tid, r.blocker_call ? "call" : "guest code",
+           r.blocker_call, r.threads);
+    }
+    const long long t0 = mono_ns();
+    thaw_threads();
+    if (r.ok) logf("ikernel: swap drill: pid %d: thawed in %lld us", proc::self_pid(), (mono_ns() - t0) / 1000);
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+bool swap_abort_requested() {
+  ThreadHost* th = g_tls_th;
+  return th && __atomic_load_n(&th->swap_abort, __ATOMIC_ACQUIRE);
+}
+
+FreezeResult freeze_threads(long long timeout_ns) {
+  FreezeResult r{};
+  const long long t0 = mono_ns();
+  for (int pass = 0;; ++pass) {
+    // A thread is signalled at first sight and then every 20 ms: a host call that a signal
+    // interrupts but that is not a wait retries, and needs no storm of them.
+    const bool nudge = pass % 10 == 0;
+    int total = 0, done = 0, dormant_n = 0, rewound = 0, returned = 0;
+    ThreadHost* blocker = nullptr;
+    for (auto& slot : g_live) {
+      ThreadHost* th = slot.load(std::memory_order_acquire);
+      if (!th || th == g_tls_th) continue;
+      ++total;
+      if (!th->swap_frozen) {
+        th->swap_frozen = 1;
+        th->swap_rewound = 0;
+        __atomic_store_n(&th->swap_abort, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+      }
+      if (load(&th->stopped)) {
+        ++done;
+        rewound += th->swap_rewound;
+        returned += !th->swap_rewound;
+        continue;
+      }
+      ucontext_t* in = __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE);
+      if (load(&th->call_state) != 0 && in) {
+        if (dormant(in)) {
+          ++done;
+          ++dormant_n;
+          continue;
+        }
+        if (nudge) syscall(SYS_tgkill, getpid(), th->host_tid, kSwapSignal);  // ends the wait it is in
+      } else if (nudge) {
+        syscall(SYS_tgkill, getpid(), th->host_tid, kSuspendSignal);  // stands it still in guest code
+      }
+      blocker = th;
+    }
+    r.threads = total;
+    r.took_ns = mono_ns() - t0;
+    if (done == total) {
+      r.ok = true;
+      r.rewound = rewound;
+      r.dormant = dormant_n;
+      r.returned = returned;
+      return r;
+    }
+    if (r.took_ns > timeout_ns) {
+      r.blocker_tid = blocker->host_tid;
+      ucontext_t* in = __atomic_load_n(&blocker->in_call, __ATOMIC_ACQUIRE);
+      r.blocker_call = in ? static_cast<long long>(in->uc_mcontext.regs[16]) : 0;
+      return r;
+    }
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+}
+
+void thaw_threads() {
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th || !th->swap_frozen) continue;
+    th->swap_frozen = 0;
+    __atomic_store_n(&th->swap_abort, 0, __ATOMIC_SEQ_CST);
+    if (__atomic_sub_fetch(&th->suspend_count, 1, __ATOMIC_SEQ_CST) == 0)
+      futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  }
+}
+
+void swap_drill_requested() {
+  g_drill_req.fetch_add(1, std::memory_order_release);
+  syscall(SYS_futex, reinterpret_cast<int32_t*>(&g_drill_req), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+
+void start_swap_drill() {
+  if (g_drill_pid == getpid()) return;  // a forked child has none of its parent's threads
+  g_drill_pid = getpid();
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 64 * 1024);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  if (create_host_thread(&t, &attr, drill_main, nullptr) != 0) logf("ikernel: swap drill: no thread");
+  pthread_attr_destroy(&attr);
 }
 
 int thread_resume_port(uint32_t port) {
@@ -841,6 +1005,7 @@ ThreadHost* thread_prepare() {
   auto* th = reinterpret_cast<ThreadHost*>(base);
   memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
+  th->swap_abort = th->swap_rewound = th->swap_frozen = 0;  // a retired block keeps old values
   th->magic = ThreadHost::kMagic;
   uint64_t x18;
   asm volatile("mov %0, x18" : "=r"(x18));
@@ -881,7 +1046,9 @@ ThreadHost* thread_prepare() {
   // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
   // with them cannot run the cache with its keys on, which needs the key-control prctl
   // (Linux 5.13, or a backport such as Android 5.10 GKI) to turn off.
-  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0 && (getauxval(AT_HWCAP) & HWCAP_PACA))
+  const auto& hc = compat::caps();
+  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0 &&
+      hc.has_hw_address_pauth && !hc.has_fpac_trap)
     fatal("the processor has pointer authentication, and its keys cannot be turned off "
           "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later, or a kernel with the backport)");
   return th;
@@ -893,16 +1060,6 @@ ThreadHost* current_thread() {
   return th->magic == ThreadHost::kMagic ? th : nullptr;
 }
 
-void log_guest_frames(uint64_t fp) {
-  // Frame-pointer walk through guest frames.
-  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
-    uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
-    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
-    if (next <= fp) break;
-    fp = next;
-  }
-}
-
 namespace {
 
 // Reads guest memory that may not be mapped: false where any of it is not.
@@ -911,6 +1068,34 @@ bool read_guest(uint64_t addr, void* out, size_t n) {
   return process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) ==
          static_cast<ssize_t>(n);
 }
+
+}  // namespace
+
+void log_guest_frames(uint64_t fp) {
+  // Frame-pointer walk through guest frames. Use process_vm_readv (read_guest) so an
+  // async dump signal (SIGPWR) or a mid-spawn/unmapped frame pointer never faults the host.
+  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+    uint64_t frame[2];
+    if (!read_guest(fp, frame, sizeof frame)) break;
+    uint64_t next = frame[0], ret = frame[1];
+    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
+    if (next <= fp) break;
+    fp = next;
+  }
+}
+
+void log_host_frames(uint64_t fp) {
+  for (int i = 0; i < 12 && fp >= 0x100000000ull && (fp & 7) == 0; ++i) {
+    uint64_t frame[2];
+    if (!read_guest(fp, frame, sizeof frame)) break;
+    uint64_t next = frame[0], ret = frame[1];
+    logf("  host frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
+    if (next <= fp || next - fp > (8ull << 20)) break;
+    fp = next;
+  }
+}
+
+namespace {
 
 // A C string of the guest's, for the log: up to cap - 1 bytes, as far as it can be read.
 void read_guest_string(uint64_t addr, char* out, size_t cap) {
@@ -1108,17 +1293,35 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
       }
     }
     if (fd >= 0) close(fd);
+    swap_census();
   }
   ThreadHost* th = current_thread();
   ucontext_t* g = vm::in_guest(uc->uc_mcontext.pc) ? uc : th ? th->in_call : nullptr;
   if (!g) {
-    logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());
+    logf("ikernel: thread %d (%s pid %d): not in guest code (host pc %#llx lr %#llx)",
+         self, g_exe_path, proc::self_pid(),
+         (unsigned long long)uc->uc_mcontext.pc, (unsigned long long)uc->uc_mcontext.regs[30]);
+    log_host_frames(uc->uc_mcontext.regs[29]);
   } else {
     auto& m = g->uc_mcontext;
-    logf("ikernel: thread %d (%s pid %d): %s pc %#llx lr %#llx x16 %lld x0 %#llx x1 %#llx x2 %#llx", self,
-         g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call", (unsigned long long)m.pc,
-         (unsigned long long)m.regs[30], (long long)m.regs[16], (unsigned long long)m.regs[0],
-         (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
+    logf("ikernel: thread %d (%s pid %d): %s pc %#llx lr %#llx x16 %lld x0 %#llx x1 %#llx x2 %#llx (host pc %#llx lr %#llx)",
+         self, g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call",
+         (unsigned long long)m.pc, (unsigned long long)m.regs[30], (long long)m.regs[16],
+         (unsigned long long)m.regs[0], (unsigned long long)m.regs[1], (unsigned long long)m.regs[2],
+         (unsigned long long)uc->uc_mcontext.pc, (unsigned long long)uc->uc_mcontext.regs[30]);
+    if (g != uc) log_host_frames(uc->uc_mcontext.regs[29]);
+    // In mach_msg (traps -31 and -47): what it last sent, and to whom. A thread waiting on a
+    // reply is waiting on that process (pid 1: launchd still holds the port, the service
+    // has not been started).
+    const ipc::LastSend& ls = ipc::last_send();
+    if ((m.regs[16] == static_cast<uint64_t>(-31) || m.regs[16] == static_cast<uint64_t>(-47) ||
+         m.regs[16] == 375 /* kevent_id: a workloop's synchronous XPC reply */) && ls.at_ns) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+      logf("ikernel: thread %d last sent msgh_id %u to pid %d (queued there: %u) %lld ms ago", self, ls.msg_id,
+           ls.recv_pid, ls.backlog, static_cast<long long>((now - ls.at_ns) / 1000000LL));
+    }
     log_guest_frames(m.regs[29]);
   }
   errno = saved;
@@ -1144,6 +1347,11 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   uint64_t pc = uc->uc_mcontext.pc;
   if (sig == kDumpSignal) {
     dump_guest_threads(si, uc);
+    return;
+  }
+  if (sig == kSwapSignal) return;  // it has ended the futex wait or host call it came in
+  if (sig == kDrillSignal) {
+    swap_drill_requested();
     return;
   }
   if (sig == kSuspendSignal) {
@@ -1205,10 +1413,38 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
     return;
   }
+  // On ARMv8.6 FEAT_FPAC hosts without FEAT_FPACCOMBINE (e.g., Kirin 9020 under
+  // HarmonyOS NEXT), authenticated branch/return instructions (BLRAA/BRAA/RETAA/RETAB)
+  // in unmodified code (such as libcorecrypto.dylib, kept intact for its FIPS hash)
+  // fail authentication on unsigned shared-cache pointers by setting error bits in
+  // bits 54:53 (or carrying an unstripped PAC tag in bits 63:39) and jumping there,
+  // raising an instruction-fetch SIGSEGV at a non-canonical PC while SP stays in guest
+  // memory. Strip the PAC/error bits and resume at the canonical guest instruction.
+  if (sig == SIGSEGV && compat::caps().has_fpac_trap && !vm::in_guest(pc) &&
+      vm::in_guest(uc->uc_mcontext.sp)) {
+    const uint64_t fault_addr = reinterpret_cast<uint64_t>(si->si_addr);
+    const uint64_t stripped_pc = pc & 0x0000007FFFFFFFFFull;
+    const bool same_fetch =
+        ((fault_addr ^ pc) & 0x00FFFFFFFFFFFFFFull) == 0;  // ignore TBI top byte (63:56)
+    if (same_fetch && (pc & ~0x0000007FFFFFFFFFull) != 0 && (stripped_pc & 3) == 0 &&
+        vm::range_in_guest(stripped_pc, 4)) {
+      uint32_t probe_insn = 0;
+      iovec local{&probe_insn, sizeof probe_insn};
+      iovec remote{reinterpret_cast<void*>(stripped_pc), sizeof probe_insn};
+      const int saved_errno = errno;
+      const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+      errno = saved_errno;
+      if (got == sizeof probe_insn) {
+        uc->uc_mcontext.pc = stripped_pc;
+        return;
+      }
+    }
+  }
   if (!vm::in_guest(pc)) {
     // A fault in the kernel itself: report and die with the default action.
-    logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
-         (unsigned long long)uc->uc_mcontext.regs[30],
+    logf("ikernel: host fault signal %d pc %#llx lr %#llx sp %#llx addr %#llx (%s)", sig,
+         (unsigned long long)pc, (unsigned long long)uc->uc_mcontext.regs[30],
+         (unsigned long long)uc->uc_mcontext.sp,
          (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
     // Host frame chain (symbolize with llvm-addr2line -e build/android/ikernel).
     uint64_t fp = uc->uc_mcontext.regs[29];
@@ -1251,11 +1487,29 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       }
       return;
     }
-    case SIGILL:
-      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
+    case SIGILL: {
+      if (!compat::caps().has_seccomp_trap && si->si_code == ILL_ILLOPC) {
+        uint32_t insn = 0;
+        memcpy(&insn, reinterpret_cast<const void*>(uc->uc_mcontext.pc), sizeof insn);
+        if (insn == compat::kSvcTrapUdf) {
+          uc->uc_mcontext.pc += 4;
+          ThreadHost* th = current_thread();
+          if (th) call_enter(th, uc);
+          trap::dispatch(uc);
+          if (th) {
+            call_leave(th, uc);
+            apply_darwin_mask_to_sigset(th->guest_sigmask, &uc->uc_sigmask);
+          }
+          return;
+        }
+      }
+      const bool can_emulate_ill = (si->si_code == ILL_ILLOPC) ||
+                                   (si->si_code == ILL_ILLOPN && compat::caps().has_fpac_trap);
+      if (can_emulate_ill && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
+    }
     case SIGTRAP:
       if (probe_hit(uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
@@ -1317,6 +1571,9 @@ void install_signal_handlers() {
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
+  if (sigaction(kDrillSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDrillSignal);
+  sa.sa_flags &= ~SA_RESTART;  // the point of it: the wait it lands in returns EINTR
+  if (sigaction(kSwapSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSwapSignal);
   dump_signal_mask(SIG_BLOCK);
 }
 
@@ -1457,6 +1714,10 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
       return d::EINTR_;
     }
     ::sigsuspend(&lmask);
+    if (swap_abort_requested()) {  // a freeze: trap.cpp rewinds the call, the mask never changed
+      pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
+      return d::EINTR_;
+    }
   }
 }
 
@@ -1628,6 +1889,10 @@ void guest_signals_on_exec(ThreadHost* th) {
 }
 
 void install_seccomp() {
+  if (!compat::caps().has_seccomp_trap) {
+    logf("ikernel: host seccomp trap unavailable; using userspace fast-svc + UDF trap mode");
+    return;
+  }
   // Trap every syscall whose pc is in [kGuestLo, kGuestHi): the guest's code.
   struct sock_filter f[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),

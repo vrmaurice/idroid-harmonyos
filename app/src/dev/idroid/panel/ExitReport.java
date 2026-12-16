@@ -67,6 +67,11 @@ final class ExitReport {
                 + "\n" + p.getString("time", "") + "\n" + detail;
     }
 
+    static synchronized String lastSummary(Context c) {
+        SharedPreferences p = prefs(c);
+        return p.getString(KEY, null) == null ? "none" : format(c, p).replace('\n', ' ');
+    }
+
     static void preview(Activity a) {
         String id, text;
         synchronized (ExitReport.class) {

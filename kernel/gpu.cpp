@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "gpu.h"
+#include "census.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -923,4 +924,7 @@ void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock,
 
 bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}) == 0; }
 
+
+// The swap census: whether this process holds a GPU context.
+void census(Census& c) { c.add("gpu_context", g_slot >= 0); }
 }  // namespace idroid::gpu

@@ -196,7 +196,12 @@ final class GuestFiles {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
                 return;
             }
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+            java.util.List<String> cmd = new java.util.ArrayList<>(
+                    Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
+            if (Setup.phantom(c) == Setup.Phantom.CONSTRAINED) {
+                cmd.add("-constrained-procs");
+            }
+            Process p = new ProcessBuilder(cmd)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();

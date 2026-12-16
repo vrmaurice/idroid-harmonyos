@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The Mac's end of the app's developer link, for phones where adb cannot reach the app.
+
+On HarmonyOS the Android app runs in a container (AnCo) that USB debugging (hdc) cannot
+see into, and that cannot run anything hdc pushes. The app can reach this computer over the
+local network, though: given this computer's address (Settings > Developer diagnostics >
+Mac dev link), it asks here for a newer APK, sends its log archives here, and does what
+this end asks of it.
+
+  scripts/devlink.py serve [--port 8765] [--apk build/apk/idroid.apk]
+      Serves the link (leave it running). Received files go under build/devlink/.
+  scripts/devlink.py logs [--timeout 120]
+      Asks the app for its logs (with every guest thread's stack) and waits for them.
+  scripts/devlink.py update
+      Asks the app to install the APK this end serves (the phone asks to confirm).
+  scripts/devlink.py probe
+      Asks the app to run its declared-process probe (Probe.java); the report arrives in
+      build/devlink/logs as probe-*.txt after about three minutes.
+  scripts/devlink.py drill [--count 1] [--every 15]
+      Asks the app for swap drills: every iOS process freezes all its threads, holds them
+      2 s and thaws them (docs/process-swapping-plan.md, phase 1); ikernel.log says how.
+  scripts/devlink.py shot
+      The phone's screen, by hdc, to build/devlink/shot.jpeg.
+  scripts/devlink.py push [--apk build/apk/idroid.apk]
+      Copies the APK by hdc into HarmonyOS's Download folder (as idroid-devlink.apk), for a
+      phone whose app has no link yet: open it from Files there to install it.
+
+Endpoints (plain HTTP/1.0, one request a connection):
+  GET  /apk/sha256   the served APK's SHA-256 (hex), or 404
+  GET  /apk          the served APK
+  GET  /cmd          the command waiting for the app ("logs", "update"), or empty
+  POST /logs?name=N  a log archive from the app
+  POST /live         the tail of the running boot's ikernel.log
+"""
+
+import argparse
+import hashlib
+import http.server
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "build", "devlink")
+CMD = os.path.join(OUT, "cmd")
+LOGS = os.path.join(OUT, "logs")
+LIVE = os.path.join(OUT, "live-ikernel.log")
+HDC = os.path.join(ROOT, "work", "ohos-toolchains", "toolchains", "hdc")
+MAX_UPLOAD = 256 << 20
+
+
+def lan_addresses():
+    """This computer's IPv4 addresses that a phone on the same network could reach."""
+    out = []
+    for iface in ("en0", "en1", "en2"):
+        try:
+            a = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True).stdout.strip()
+        except OSError:
+            a = ""
+        if a:
+            out.append(a)
+    if not out:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("192.0.2.1", 9))  # no packet is sent: only picks the route
+                out.append(s.getsockname()[0])
+        except OSError:
+            pass
+    return out
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "idroid-devlink/1"
+    apk = None  # set by serve()
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s - %s\n" % (time.strftime("%H:%M:%S"), self.client_address[0], fmt % args))
+
+    def reply(self, code, body=b"", ctype="text/plain"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/apk/sha256":
+            if not os.path.isfile(self.apk):
+                return self.reply(404, b"no apk\n")
+            h = hashlib.sha256()
+            with open(self.apk, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            return self.reply(200, h.hexdigest().encode())
+        if path == "/apk":
+            if not os.path.isfile(self.apk):
+                return self.reply(404, b"no apk\n")
+            with open(self.apk, "rb") as f:
+                data = f.read()
+            return self.reply(200, data, "application/vnd.android.package-archive")
+        if path == "/cmd":
+            cmd = ""
+            try:
+                with open(CMD) as f:
+                    cmd = f.read().strip()
+                os.remove(CMD)
+            except FileNotFoundError:
+                pass
+            if cmd:
+                print("%s asked the app to: %s" % (time.strftime("%H:%M:%S"), cmd), flush=True)
+            return self.reply(200, cmd.encode())
+        return self.reply(404, b"unknown\n")
+
+    def do_POST(self):
+        url = urllib.parse.urlparse(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_UPLOAD:
+            return self.reply(400, b"bad length\n")
+        data = b""
+        while len(data) < length:
+            chunk = self.rfile.read(min(1 << 20, length - len(data)))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) != length:
+            return self.reply(400, b"short body\n")
+        if url.path == "/logs":
+            name = urllib.parse.parse_qs(url.query).get("name", [""])[0]
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name) or name.startswith("."):
+                name = time.strftime("idroid-logs-%Y%m%d-%H%M%S.zip")
+            os.makedirs(LOGS, exist_ok=True)
+            dest = os.path.join(LOGS, name)
+            with open(dest, "wb") as f:
+                f.write(data)
+            print("%s logs received: %s (%d bytes)" % (time.strftime("%H:%M:%S"), dest, len(data)), flush=True)
+            return self.reply(200, b"ok\n")
+        if url.path == "/live":
+            tmp = LIVE + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, LIVE)
+            return self.reply(200, b"ok\n")
+        return self.reply(404, b"unknown\n")
+
+
+def serve(args):
+    os.makedirs(OUT, exist_ok=True)
+    Handler.apk = os.path.abspath(args.apk)
+    httpd = http.server.ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
+    addrs = lan_addresses()
+    print("devlink: serving %s on port %d" % (Handler.apk, args.port))
+    print("devlink: in iDroid, Settings > Developer diagnostics > Mac dev link: %s" %
+          (" or ".join("%s:%d" % (a, args.port) for a in addrs) or "(this Mac's Wi-Fi address):%d" % args.port))
+    print("devlink: files go to %s" % OUT, flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def ask(cmd):
+    os.makedirs(OUT, exist_ok=True)
+    with open(CMD, "w") as f:
+        f.write(cmd + "\n")
+
+
+def logs(args):
+    before = set(os.listdir(LOGS)) if os.path.isdir(LOGS) else set()
+    ask("logs")
+    print("devlink: asked the app for its logs; waiting (the app looks every 5 s)...", flush=True)
+    end = time.time() + args.timeout
+    while time.time() < end:
+        time.sleep(1)
+        now = set(os.listdir(LOGS)) if os.path.isdir(LOGS) else set()
+        new = sorted(now - before)
+        if new:
+            path = os.path.join(LOGS, new[-1])
+            size = -1
+            while size != os.path.getsize(path):  # the server may still be writing it
+                size = os.path.getsize(path)
+                time.sleep(0.5)
+            print(path)
+            return 0
+    print("devlink: no logs within %d s (is the app open, and its Mac dev link set?)" % args.timeout,
+          file=sys.stderr)
+    return 1
+
+
+def update(args):
+    ask("update")
+    print("devlink: asked the app to install the served APK; confirm on the phone")
+    return 0
+
+
+def drill(args):
+    for i in range(args.count):
+        if i:
+            time.sleep(args.every)
+        ask("drill")
+        end = time.time() + 30
+        while os.path.exists(CMD) and time.time() < end:
+            time.sleep(0.5)
+        print("devlink: drill %d of %d %s" % (i + 1, args.count,
+              "taken" if not os.path.exists(CMD) else "not taken (is the app open?)"), flush=True)
+
+
+def probe(args):
+    ask("probe")
+    print("devlink: asked the app to run its probe; the report comes in about three minutes")
+    return 0
+
+
+def shot(args):
+    if not os.path.isfile(HDC):
+        print("devlink: no hdc at %s" % HDC, file=sys.stderr)
+        return 1
+    os.makedirs(OUT, exist_ok=True)
+    remote = "/data/local/tmp/idroid-shot.jpeg"
+    dest = os.path.join(OUT, "shot.jpeg")
+    subprocess.run([HDC, "shell", "snapshot_display -f " + remote], check=True, capture_output=True)
+    subprocess.run([HDC, "file", "recv", remote, dest], check=True, capture_output=True)
+    subprocess.run([HDC, "shell", "rm -f " + remote], capture_output=True)
+    print(dest)
+    return 0
+
+
+def push(args):
+    if not os.path.isfile(HDC):
+        print("devlink: no hdc at %s" % HDC, file=sys.stderr)
+        return 1
+    # The shell may write files into Download, but not make folders there.
+    remote = "/storage/media/100/local/files/Docs/Download/idroid-devlink.apk"
+    subprocess.run([HDC, "file", "send", os.path.abspath(args.apk), remote], check=True)
+    print("devlink: on the phone, Files > Download > idroid-devlink.apk")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="what", required=True)
+    s = sub.add_parser("serve")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--apk", default=os.path.join(ROOT, "build", "apk", "idroid.apk"))
+    l = sub.add_parser("logs")
+    l.add_argument("--timeout", type=int, default=120)
+    sub.add_parser("update")
+    sub.add_parser("shot")
+    sub.add_parser("probe")
+    d = sub.add_parser("drill")
+    d.add_argument("--count", type=int, default=1)
+    d.add_argument("--every", type=int, default=15)
+    u = sub.add_parser("push")
+    u.add_argument("--apk", default=os.path.join(ROOT, "build", "apk", "idroid.apk"))
+    args = p.parse_args()
+    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill}[args.what](args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

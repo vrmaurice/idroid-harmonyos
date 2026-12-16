@@ -18,4 +18,7 @@ void quiescent_tick();
 // forking, since some hosts return inconsistent values across reads.
 uint64_t host_frequency();
 uint64_t reported_frequency();  // original register sample for diagnostics
+// Cached host CPU count (sampled before the first fork so children never call
+// sysconf(_SC_NPROCESSORS_CONF) -> fopen -> Bionic sglue_mutex during exec_image).
+int ncpu();
 }  // namespace idroid::commpage

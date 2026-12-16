@@ -14,6 +14,9 @@ namespace idroid::proc {
 
 // Sets up the process table with the first process (pid 1, task 0).
 void init_first(int32_t pid);
+// Soft live-process ceiling for hosts that enforce Android's 32-process phantom limit
+// (0 = unlimited, the default on standard Android).
+void set_max_procs(int n);
 int32_t self_pid();
 
 // A kernel object shared by every process, created in the first one (names are fixed in
@@ -79,6 +82,11 @@ void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_I
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
+// proc_info(PROC_INFO_CALL_DIRTYCONTROL): a process's dirty tracking, as XNU keeps it
+// (bsd/kern/kern_memorystatus.c). A tracked process that allows idle exit and is clean holds
+// no transaction: XNU's jetsam takes it first, and the process budget does too. Returns 0 or a
+// Darwin errno; *retval for PROC_DIRTYCONTROL_GET.
+int dirty_control(int32_t pid, int flavor, uint64_t arg, int32_t* retval);
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);

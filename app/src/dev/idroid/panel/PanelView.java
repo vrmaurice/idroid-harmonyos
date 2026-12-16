@@ -207,6 +207,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static volatile long layerFramesAtBoot;
     private boolean waking;            // main thread: the touch under way is the side button
     private volatile String status = "", statusDetail = "";  // none for an ordinary boot
+    private volatile String bootSummary = "", bootLog = "";  // live boot activity and log tail while booting
     private volatile boolean failed;  // the boot ended: the word and its reason are the screen, and the layer is hidden
     private final Object drawLock = new Object();  // one drawing at a time: the link's thread, the main one, a boot's
     private PanelLink link;
@@ -281,6 +282,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
+    /** Live boot progress summary and recent ikernel.log lines shown beneath the boot splash. */
+    void setBootActivity(String summary, String log) {
+        bootSummary = summary != null ? summary : "";
+        bootLog = log != null ? log : "";
+        draw();
+    }
+
+    private volatile long guestTouchAt;  // uptime ms of the last touch on iOS's screen (0 = none)
+
+    /** When the screen was last touched while iOS showed (uptime ms), or 0 if never. */
+    long lastGuestTouch() {
+        return guestTouchAt;
+    }
+
+    /** True once iOS has finished fading in past the boot splash. */
+    boolean isShowingGuest() {
+        synchronized (lock) {
+            return !failed && shown(SystemClock.uptimeMillis()) >= 1f;
+        }
+    }
+
     /** A new boot: the failure the last one ended with goes. */
     void clearFailure() {
         layerFramesAtBoot = DisplayLink.frames();
@@ -288,6 +310,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         failed = false;
         status = "";
         statusDetail = "";
+        bootSummary = "";
+        bootLog = "";
         draw();
     }
 
@@ -867,6 +891,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         c.translate(screen.centerX() - room / 2, screen.centerY());
         detail.draw(c);
         c.restore();
+        drawBootLogBox(c, screen.centerY() + detail.getHeight() + screen.width() * 0.05f, 1f);
     }
 
     /**
@@ -904,7 +929,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             long now = SystemClock.uptimeMillis();
             boolean up = up(now);
             moving = (surfaceReady || externalHolder != null) && (splashStart == 0 ? !up
-                    : splashFade != 0 || up || now - splashStart < (long) (BootAnimation.INTRO * 1000));
+                    : splashFade != 0 || up
+                    || now - splashStart < (long) (BootAnimation.INTRO * 1000));
         }
         if (moving && !ticking) {
             ticking = true;
@@ -989,8 +1015,71 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             c.translate(screen.centerX() - room / 2, y + screen.width() * 0.07f - line.getTextSize());
             detail.draw(c);
             c.restore();
+            float barTop = y + screen.width() * 0.07f + detail.getHeight() + screen.width() * 0.03f;
+            drawBootActivity(c, barTop, told);
         }
         c.restoreToCount(saved);
+    }
+
+    /** Sweeping activity bar, process/log counters, and live tail of ikernel.log during boot. */
+    private void drawBootActivity(Canvas c, float top, float alphaScale) {
+        String sum = bootSummary;
+        String log = bootLog;
+        if (sum.isEmpty() && log.isEmpty()) return;
+        float barW = screen.width() * 0.62f;
+        float barH = Math.max(4f, screen.width() * 0.009f);
+        float left = screen.centerX() - barW / 2f;
+        float radius = barH / 2f;
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setColor(Color.argb((int) (90 * alphaScale), 255, 255, 255));
+        c.drawRoundRect(left, top, left + barW, top + barH, radius, radius, p);
+        float phase = ((SystemClock.uptimeMillis() % 1800L) / 1800f);
+        float segW = barW * 0.32f;
+        float pos = left - segW + phase * (barW + segW);
+        float segL = Math.max(left, pos);
+        float segR = Math.min(left + barW, pos + segW);
+        if (segR > segL) {
+            p.setColor(Color.argb((int) (220 * alphaScale), 0x3d, 0xdc, 0x84));
+            c.drawRoundRect(segL, top, segR, top + barH, radius, radius, p);
+        }
+        float curY = top + barH + screen.width() * 0.045f;
+        if (!sum.isEmpty()) {
+            textPaint.setAlpha((int) (210 * alphaScale));
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            textPaint.setTextSize(screen.width() * 0.028f);
+            c.drawText(sum, screen.centerX(), curY, textPaint);
+            curY += screen.width() * 0.035f;
+        }
+        drawBootLogBox(c, curY, alphaScale);
+    }
+
+    private void drawBootLogBox(Canvas c, float top, float alphaScale) {
+        String log = bootLog;
+        if (log.isEmpty()) return;
+        float pad = screen.width() * 0.03f;
+        float boxW = screen.width() * 0.90f;
+        float boxL = screen.centerX() - boxW / 2f;
+        float maxH = screen.bottom - top - screen.width() * 0.16f;
+        if (maxH < screen.width() * 0.12f) return;
+        android.text.TextPaint mono = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+        mono.setColor(Color.argb((int) (215 * alphaScale), 0xc8, 0xd6, 0xce));
+        mono.setTypeface(android.graphics.Typeface.MONOSPACE);
+        mono.setTextSize(screen.width() * 0.022f);
+        int textW = Math.max(1, (int) (boxW - pad * 2f));
+        android.text.StaticLayout layout = android.text.StaticLayout.Builder
+                .obtain(log, 0, log.length(), mono, textW)
+                .setMaxLines(10)
+                .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                .build();
+        float boxH = Math.min(maxH, layout.getHeight() + pad * 2f);
+        Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bg.setColor(Color.argb((int) (170 * alphaScale), 0x16, 0x1a, 0x18));
+        c.drawRoundRect(boxL, top, boxL + boxW, top + boxH, screen.width() * 0.02f, screen.width() * 0.02f, bg);
+        c.save();
+        c.clipRect(boxL + pad, top + pad, boxL + boxW - pad, top + boxH - pad);
+        c.translate(boxL + pad, top + pad);
+        layout.draw(c);
+        c.restore();
     }
 
     // ---- the link (its reader thread) ----
@@ -1631,6 +1720,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && isShowingGuest())
+            guestTouchAt = SystemClock.uptimeMillis();
         if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;

@@ -303,6 +303,9 @@ int copy_token(const void* start, uint32_t length, uint64_t usize, uint64_t uadd
 // The value of an entitlement in a program's signature, read from the XML form
 // (<key>NAME</key> followed by the value): "" when the entitlement is absent or false, the
 // text of its first string when it is a string or a list of strings, "true" otherwise.
+void codesign_before_fork() { g_sig_mu.lock(); }
+void codesign_after_fork() { g_sig_mu.unlock(); }
+
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap) {
   out[0] = 0;
   // Asked of this process's own executable (its exec, its MIG calls): the file it runs.

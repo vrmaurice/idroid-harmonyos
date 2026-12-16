@@ -14,6 +14,7 @@
 #include <initializer_list>
 
 #include "commpage.h"
+#include "compat/host_caps.h"
 #include "log.h"
 #include "signals.h"
 #include "quiescent.h"
@@ -24,6 +25,11 @@ extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_time_mode = 0;
 
 namespace idroid::commpage {
 namespace {
+
+// Cached before the first fork: Bionic's sysconf(_SC_NPROCESSORS_CONF) calls fopen() ->
+// __sfp() (which locks Bionic's global sglue_mutex, unprotected by fork()). Calling it inside
+// a forked child's exec_image() deadlocks whenever another parent thread held sglue_mutex.
+int g_ncpu = 0;
 
 template <typename T>
 void put(uint8_t* page, uint32_t off, T v) {
@@ -89,7 +95,7 @@ uint64_t capabilities(int ncpu) {
   if (hw & HWCAP_LRCPC) c |= 0x1000000000000ull;
   if (hw & HWCAP_ILRCPC) c |= 0x2000000000000ull;
   if (hw & HWCAP_JSCVT) c |= 0x4000000000000ull;
-  if (hw & HWCAP_PACA) c |= 0x8000000000000ull;    // instructions exist; keys are off
+  if (!compat::caps().need_strip_pauth()) c |= 0x8000000000000ull;  // instructions exist; keys are off
   if (hw & HWCAP_DCPOP) c |= 0x10000000000000ull;
   if (hw2 & HWCAP2_DCPODP) c |= 0x20000000000000ull;
   if (hw & HWCAP_USCAT) c |= 0x40000000000000ull;  // LSE2
@@ -132,6 +138,15 @@ void quiescent_tick() {
     quiescent::publish(counter, g_shared->pace, step, cntvct);
 }
 
+int ncpu() {
+  int n = __atomic_load_n(&g_ncpu, __ATOMIC_ACQUIRE);
+  if (n > 0) return n;
+  long v = sysconf(_SC_NPROCESSORS_CONF);
+  n = v > 0 ? static_cast<int>(v) : 1;
+  __atomic_store_n(&g_ncpu, n, __ATOMIC_RELEASE);
+  return n;
+}
+
 void install() {
   const int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-commpage", 1 /*MFD_CLOEXEC*/));
   void* shared = fd >= 0 && ftruncate(fd, kSharedSize) == 0
@@ -149,8 +164,8 @@ void install() {
   g_shared->pace.store(cntvct() & ~1ull, std::memory_order_relaxed);
   auto* rw = g_shared->page;
   auto* ro = reinterpret_cast<uint8_t*>(vm::kCommpageRo);
-  int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
-  uint64_t caps = capabilities(ncpu);
+  int n = ncpu();
+  uint64_t caps = capabilities(n);
   struct sysinfo si;
   sysinfo(&si);
   uint64_t mem = static_cast<uint64_t>(si.totalram) * si.mem_unit;
@@ -160,14 +175,14 @@ void install() {
     put<uint64_t>(p, 0x010, caps);
     put<uint16_t>(p, 0x01E, 3);                        // _COMM_PAGE_THIS_VERSION
     put<uint32_t>(p, 0x020, static_cast<uint32_t>(caps));
-    put<uint8_t>(p, 0x022, static_cast<uint8_t>(ncpu));
+    put<uint8_t>(p, 0x022, static_cast<uint8_t>(n));
     put<uint8_t>(p, 0x024, 14);                        // user page shift 32
     put<uint8_t>(p, 0x025, 14);                        // user page shift 64
     put<uint16_t>(p, 0x026, 64);                       // cache line
     put<uint8_t>(p, 0x02F, 1);                         // clusters
-    put<uint8_t>(p, 0x034, static_cast<uint8_t>(ncpu));
-    put<uint8_t>(p, 0x035, static_cast<uint8_t>(ncpu));
-    put<uint8_t>(p, 0x036, static_cast<uint8_t>(ncpu));
+    put<uint8_t>(p, 0x034, static_cast<uint8_t>(n));
+    put<uint8_t>(p, 0x035, static_cast<uint8_t>(n));
+    put<uint8_t>(p, 0x036, static_cast<uint8_t>(n));
     put<uint8_t>(p, 0x037, 14);                        // kernel page shift
     put<uint64_t>(p, 0x038, mem);
     put<uint32_t>(p, 0x080, 0xda33d83d);               // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
@@ -189,7 +204,7 @@ void install() {
   update_fast_time(!(log_on(Log::kTrap) || log_on(Log::kEnter) || log_on(Log::kCaller)) &&
                    !probes_configured());
   ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu, host counter %llu Hz (CNTFRQ_EL0 %llu)",
-       (unsigned long long)caps, ncpu, (unsigned long long)mem,
+       (unsigned long long)caps, n, (unsigned long long)mem,
        (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom,
        (unsigned long long)host_rate, (unsigned long long)reported_frequency());
 }

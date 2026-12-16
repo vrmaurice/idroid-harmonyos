@@ -1944,3 +1944,103 @@ func TestLocationJob(t *testing.T) {
 		t.Fatal("the location job stayed without its daemon")
 	}
 }
+
+func TestConstrainedProcsPrune(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	locDaemon := filepath.Join(root, "usr/libexec/idroid-location")
+	if err := os.MkdirAll(filepath.Dir(locDaemon), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(locDaemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	orig := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist": map[string]any{
+				"Label":     "com.apple.SpringBoard",
+				"RunAtLoad": true,
+				"KeepAlive": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.bluetoothd.plist": map[string]any{
+				"Label":        "com.apple.bluetoothd",
+				"RunAtLoad":    true,
+				"KeepAlive":    true,
+				"MachServices": map[string]any{"com.apple.bluetoothd": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{
+				"Label":     "com.apple.chronod",
+				"RunAtLoad": true,
+			},
+		},
+	}
+	if err := writePlist(cache, orig); err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]any {
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+
+	// Standard mode keeps bluetoothd eager and registers idroid-location.
+	if err := pruneLaunchdCacheFor(root, false); err != nil {
+		t.Fatal(err)
+	}
+	lds := read()
+	bt := lds["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].(map[string]any)
+	if bt["RunAtLoad"] != true {
+		t.Fatalf("standard mode stripped bluetoothd RunAtLoad: %#v", bt)
+	}
+	if lds[locationJobKey] == nil {
+		t.Fatal("standard mode missing idroid-location job")
+	}
+
+	// Constrained mode re-prunes from .orig: defers bluetoothd (keeping MachServices),
+	// keeps SpringBoard and chronod eager, and omits eager idroid-location.
+	if err := pruneLaunchdCacheFor(root, true); err != nil {
+		t.Fatal(err)
+	}
+	lds = read()
+	bt = lds["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].(map[string]any)
+	if _, has := bt["RunAtLoad"]; has {
+		t.Fatalf("constrained mode kept bluetoothd RunAtLoad: %#v", bt)
+	}
+	if _, has := bt["KeepAlive"]; has {
+		t.Fatalf("constrained mode kept bluetoothd KeepAlive: %#v", bt)
+	}
+	if bt["MachServices"] == nil {
+		t.Fatalf("constrained mode dropped bluetoothd MachServices: %#v", bt)
+	}
+	sb := lds["/System/Library/LaunchDaemons/com.apple.SpringBoard.plist"].(map[string]any)
+	if sb["RunAtLoad"] != true {
+		t.Fatalf("constrained mode stripped SpringBoard RunAtLoad: %#v", sb)
+	}
+	ch := lds["/System/Library/LaunchDaemons/com.apple.chronod.plist"].(map[string]any)
+	if ch["RunAtLoad"] != true {
+		t.Fatalf("constrained mode stripped chronod RunAtLoad: %#v", ch)
+	}
+	if lds[locationJobKey] != nil {
+		t.Fatalf("constrained mode kept eager idroid-location job: %#v", lds[locationJobKey])
+	}
+
+	// Switching back to standard mode restores bluetoothd RunAtLoad from .orig.
+	if err := pruneLaunchdCacheFor(root, false); err != nil {
+		t.Fatal(err)
+	}
+	lds = read()
+	bt = lds["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].(map[string]any)
+	if bt["RunAtLoad"] != true {
+		t.Fatalf("restored standard mode did not restore bluetoothd RunAtLoad: %#v", bt)
+	}
+}

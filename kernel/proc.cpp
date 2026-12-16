@@ -21,6 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -64,9 +65,11 @@ pid_t fork_guest() {
   hostlink::wifi_before_fork();
   fileport::before_fork();
   trap::necp_before_fork();
+  trap::codesign_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   if (child == 0) path::fork_child();
+  trap::codesign_after_fork();
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
@@ -107,9 +110,36 @@ struct Proc {
   char container[512];            // sandbox data container path, if containerized
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   uint64_t start_abstime;         // mach_absolute_time when this process started
+  int64_t start_steady_ns;        // host steady_clock ns when this process started
+  int64_t budget_shed_ns;         // when the process budget sent it SIGKILL (0 = not shed);
+                                  // it stays live until reaped but is never picked again
+  uint64_t budget_cpu_ticks;      // its host process's utime+stime when the budget last looked
+  int64_t budget_busy_ns;         // when the budget last saw those ticks grow (0 = not yet)
+  uint8_t dirty;                  // dirty tracking (kDirty*): see dirty_control
+  int64_t clean_since_ns;         // when it was last tracked or became clean (its idle deferral)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
+
+// One program the process budget has shed (by path hash), kept in the arena so every host
+// process that sheds (launchd, and any guest that spawns) sees the same history. A program
+// that is back soon after being shed is in demand: each return doubles how long it is left
+// alone, so the budget stops killing what launchd starts again straight away.
+struct BudgetShed {
+  uint64_t hash;
+  int64_t at_ns;
+  int32_t strikes;
+};
+constexpr int kBudgetShedHistory = 96;
+
+// A deferrable spawn launchd keeps asking for (by job label or path hash): since when it has
+// waited for a free slot, so that waiting has an end (see ensure_proc_budget_before_spawn).
+struct BudgetWait {
+  uint64_t hash;
+  int64_t first_ns;
+  int64_t last_ns;
+};
+constexpr int kBudgetWaits = 48;
 
 struct Table {
   Transfers transfers;
@@ -119,6 +149,9 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
+  int32_t max_procs;               // soft live-process cap for 32-proc capped hosts (0 = off)
+  BudgetShed budget_shed[kBudgetShedHistory];  // under lock
+  BudgetWait budget_wait[kBudgetWaits];        // under lock
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -332,7 +365,16 @@ void init_first(int32_t pid) {
   p.persona = kNoPersona;
   p.asid = 100000;
   p.start_abstime = commpage::absolute_time();
+  p.start_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
   g_self = 0;
+}
+
+void set_max_procs(int n) {
+  if (!g) return;
+  g->max_procs = n > 0 ? n : 0;
+  if (g->max_procs > 0) logf("ikernel: constrained process budget active (max_procs=%d)", g->max_procs);
 }
 
 int32_t self_pid() { return self().pid; }
@@ -435,6 +477,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", path_buf, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
+  start_swap_drill();
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;
@@ -458,7 +501,7 @@ void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (!g) return;
-  if (self().pid == 1 || log_on(Log::kLoad))
+  if (self().pid == 1 || (self().pid <= 32 && status != 0) || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
   {
     shm::Hold h(g->lock);
@@ -486,21 +529,104 @@ void on_exit(int status) {
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
+namespace {
+constexpr uint8_t kDirtyTracked = 0x1, kDirtyIdleExit = 0x2, kDirtyIsDirty = 0x4, kDirtyLaunching = 0x8;
+int64_t steady_now_ns();
+}
+
+int dirty_control_locked(int32_t pid, int flavor, uint64_t arg, int32_t* retval, char* tracked_path);
+
+int dirty_control(int32_t pid, int flavor, uint64_t arg, int32_t* retval) {
+  if (!g) return d::ESRCH_;
+  char tracked[96] = {};
+  int e;
+  {
+    shm::Hold h(g->lock);
+    e = dirty_control_locked(pid, flavor, arg, retval, tracked);
+  }
+  if (tracked[0])
+    logf("ikernel: dirty tracking: pid %d (%s)%s", pid, tracked, (arg & 0x2) ? " allows idle exit" : "");
+  return e;
+}
+
+int dirty_control_locked(int32_t pid, int flavor, uint64_t arg, int32_t* retval, char* tracked_path) {
+  Proc* p = nullptr;
+  for (auto& e : g->procs)
+    if (e.used && !e.exited && e.pid == pid) {
+      p = &e;
+      break;
+    }
+  if (!p) return d::ESRCH_;
+  switch (flavor) {
+    case 1: {  // PROC_DIRTYCONTROL_TRACK: PROC_DIRTY_TRACK 1, ALLOW_IDLE_EXIT 2, DEFER 4, LAUNCH_IN_PROGRESS 8
+      if (!(p->dirty & kDirtyTracked)) {
+        const char* b = strrchr(p->path, '/');
+        snprintf(tracked_path, 96, "%s", b ? b + 1 : p->path);
+      }
+      uint8_t f = kDirtyTracked;
+      if (arg & 0x2) f |= kDirtyIdleExit;
+      if (arg & 0x8) f |= kDirtyLaunching;
+      p->dirty = static_cast<uint8_t>(f | (p->dirty & kDirtyIsDirty));
+      p->clean_since_ns = steady_now_ns();
+      return 0;
+    }
+    case 2:  // PROC_DIRTYCONTROL_SET: 1 dirty, 0 clean
+      if (!(p->dirty & kDirtyTracked)) return d::EINVAL_;
+      if (arg) {
+        p->dirty |= kDirtyIsDirty;
+      } else {
+        if (p->dirty & kDirtyIsDirty) p->clean_since_ns = steady_now_ns();
+        p->dirty &= static_cast<uint8_t>(~kDirtyIsDirty);
+      }
+      return 0;
+    case 3:  // PROC_DIRTYCONTROL_GET: TRACKED 1, ALLOWS_IDLE_EXIT 2, IS_DIRTY 4, LAUNCH_IS_IN_PROGRESS 8
+      if (retval) *retval = p->dirty;
+      return 0;
+    case 4:  // PROC_DIRTYCONTROL_CLEAR: PROC_DIRTY_LAUNCH_IN_PROGRESS
+      if (arg & 0x8) p->dirty &= static_cast<uint8_t>(~kDirtyLaunching);
+      return 0;
+    default:
+      return d::EINVAL_;
+  }
+}
+
+namespace {
+
+// Read MemTotal/MemFree/MemAvailable from /proc/meminfo using raw POSIX open/read/close
+// (never fopen/FILE*): Bionic's __sfp() locks global sglue_mutex which fork() does not
+// synchronize, so calling fopen() from launchd risks deadlocking forked children.
+void read_proc_meminfo(long* total_kb, long* free_kb, long* avail_kb,
+                       bool* have_free, bool* have_avail) {
+  int fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  char buf[2048];
+  ssize_t n = ::read(fd, buf, sizeof buf - 1);
+  ::close(fd);
+  if (n <= 0) return;
+  buf[n] = '\0';
+  for (const char* p = buf; *p; ) {
+    const char* nl = strchr(p, '\n');
+    long v = 0;
+    if (total_kb && sscanf(p, "MemTotal: %ld", &v) == 1) *total_kb = v;
+    else if (avail_kb && sscanf(p, "MemAvailable: %ld", &v) == 1) {
+      *avail_kb = v;
+      if (have_avail) *have_avail = true;
+    } else if (free_kb && sscanf(p, "MemFree: %ld", &v) == 1) {
+      *free_kb = v;
+      if (have_free) *have_free = true;
+    }
+    if (!nl) break;
+    p = nl + 1;
+  }
+}
+
+}  // namespace
+
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
   long avail_kb = 0, free_kb = 0;
   bool have_avail = false, have_free = false;
-  if (FILE* f = fopen("/proc/meminfo", "re")) {
-    char line[128];
-    while (fgets(line, sizeof line, f)) {
-      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) {
-        have_avail = true;
-        break;
-      }
-      if (sscanf(line, "MemFree: %ld", &free_kb) == 1) have_free = true;
-    }
-    fclose(f);
-  }
+  read_proc_meminfo(nullptr, &free_kb, &avail_kb, &have_free, &have_avail);
   if (have_avail) {
     *out = avail_kb > 0 ? static_cast<uint64_t>(avail_kb) * 1024ull : 0;
     return true;
@@ -557,6 +683,475 @@ bool is_protected_daemon(const char* path) {
 
 namespace {
 
+int64_t steady_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// Strict minimal core set (~16 processes) that shed_for_proc_budget() never kills on
+// 32-process-capped hosts. Keeps only the mandatory Home Screen / display / XPC /
+// sandbox / security kernel daemons permanently pinned so there are always >=12 working
+// slots below hard_cap (29) for first-boot migration (never shed) and on-demand services.
+bool is_budget_core_daemon(const char* path) {
+  if (!path || !*path) return true;
+  const std::string_view p(path);
+  if (gpu::present() && p == "/usr/libexec/cameracaptured") return true;
+  const size_t slash = p.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
+  static constexpr std::string_view kCore[] = {
+      "launchd",              "SpringBoard",       "backboardd",       "runningboardd",
+      "configd",              "logd",              "securityd",        "notifyd",
+      "distnoted",            "containermanagerd", "cfprefsd",         "lsd",
+      "powerd",               "keybagd",           "usermanagerd",
+      // PosterBoard: SpringBoard leaves the Apple logo only once it has the Lock Screen's
+      // poster from it, so shedding it there only starts the wait over. Not amfid: ikernel
+      // checks code signatures itself and never asks it, so an idle one only holds a slot.
+      "PosterBoard",
+  };
+  for (std::string_view k : kCore)
+    if (base == k) return true;
+  if (identity::mac()) {
+    static constexpr std::string_view kMacCore[] = {
+        "WindowServer", "hidd", "opendirectoryd", "diskarbitrationd", "logind", "loginwindow",
+        "coreaudiod", "iconservicesd", "launchservicesd", "coreservicesd", "secinitd", "coreauthd",
+        "pboard", "mDNSResponder",
+    };
+    for (std::string_view k : kMacCore)
+      if (base == k) return true;
+  }
+  return false;
+}
+
+bool is_budget_firstboot_daemon(const char* path) {
+  if (!path || !*path) return false;
+  const std::string_view p(path);
+  const size_t slash = p.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
+  static constexpr std::string_view kBoot[] = {
+      "installd",
+      "MobileInstallationHelperService",
+      "com.apple.MobileInstallationHelperService",  // the XPC service's own executable name
+      "containermanagerd_system",
+      "MobileGestaltHelper",
+      "profiled",
+      "com.apple.datamigrator",
+  };
+  for (std::string_view k : kBoot)
+    if (base == k) return true;
+  return false;
+}
+
+bool is_budget_deferrable_daemon(const char* path) {
+  if (!path || !*path) return false;
+  const std::string_view p(path);
+  const size_t slash = p.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
+  if (!gpu::present() && base == "cameracaptured") return true;
+  if (!identity::mac() && (base == "coreauthd" || base == "mDNSResponder")) return true;
+  static constexpr std::string_view kDefer[] = {
+      "bluetoothd",       "wifid",              "WirelessRadioManager", "WirelessRadioManagerd",
+      "PerfPowerServices", "seld",              "aonsensed",          "powerexceptionsd",
+      "locationd",        "idroid-location",    "fseventsd",          "logd_helper",
+      "timed",            "sntpd",              "dhcp6d",             "syslogd",
+      "apfs_iosd",        "ClarityBoard",       "checkerboard",
+      "devicerecoveryassistant", "idroid-installd", "bookdatastored", "nanoregistryd",
+      "nanoregistrylaunchd", "dasd",            "geod",               "biometrickitd",
+      "appprotectiond",   "mediaremoted",       "liveactivitiesd",    "donotdisturbd",
+      "usernotificationsd", "WiFiCloudAssetsXPCService",
+      "ACCHWComponentAuthService",              "PerfPowerTelemetryClientRegistrationService",
+      // Not accountsd or mobileactivationd: SpringBoard asks both, and waits for the answer,
+      // before it leaves the Apple logo.
+      "nsurlsessiond",    "mobileassetd",       "nehelper",
+      "AudioConverterService", "diskarbitrationd", "coreservicesd",
+      "localizationswitcherd",
+  };
+  for (std::string_view k : kDefer)
+    if (base == k) return true;
+  return false;
+}
+
+// Whether a spawn is of a deferrable daemon or an extension: such a spawn only takes a free
+// slot and never has another process shed for it. Shedding wifid to start accountsd and then
+// accountsd to start wifid again only spends the slots that SpringBoard's own services (its
+// wallpaper, icons, status bar) wait for. For xpcproxy the job's label names the program
+// (com.apple.mDNSResponder.reloaded, com.apple.audio.AudioConverterService): any of its
+// dot-separated parts may be the program's name.
+bool is_deferrable_spawn(const char* what, char* const* argv) {
+  if (!what || !*what) return false;
+  const std::string_view w(what);
+  if (w.find(".appex/") != std::string_view::npos) return true;
+  const size_t slash = w.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? w : w.substr(slash + 1);
+  if (base != "xpcproxy") return is_budget_deferrable_daemon(what);
+  if (!argv || !argv[0] || !argv[1]) return false;
+  const std::string_view label(argv[1]);
+  size_t at = 0;
+  while (at <= label.size()) {
+    size_t dot = label.find('.', at);
+    if (dot == std::string_view::npos) dot = label.size();
+    char part[128];
+    const size_t len = std::min(dot - at, sizeof part - 1);
+    memcpy(part, label.data() + at, len);
+    part[len] = '\0';
+    if (len > 0 && is_budget_deferrable_daemon(part)) return true;
+    at = dot + 1;
+  }
+  return false;
+}
+
+// A host process's CPU time so far (utime + stime, in clock ticks), from /proc/PID/stat, read
+// with raw open/read (no stdio: see read_proc_meminfo).
+bool host_cpu_ticks(pid_t host, uint64_t* out) {
+  char path[48];
+  snprintf(path, sizeof path, "/proc/%d/stat", static_cast<int>(host));
+  int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[1024];
+  ssize_t n = ::read(fd, buf, sizeof buf - 1);
+  ::close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  const char* q = strrchr(buf, ')');  // the name may hold spaces and parentheses
+  if (!q) return false;
+  // After ") ": state (field 3) ... utime (field 14), stime (field 15).
+  unsigned long long utime = 0, stime = 0;
+  if (sscanf(q + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) != 2)
+    return false;
+  *out = utime + stime;
+  return true;
+}
+
+// The processes the Apple logo waits on: SpringBoard and backboardd. What they ask for comes
+// first in the process budget (see ensure_proc_budget_before_spawn).
+int boot_path_pids(int32_t* out, int cap) {
+  int n = 0;
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || n >= cap) continue;
+    const char* b = strrchr(p.path, '/');
+    b = b ? b + 1 : p.path;
+    if (!strcmp(b, "SpringBoard") || !strcmp(b, "backboardd")) out[n++] = p.pid;
+  }
+  return n;
+}
+
+std::atomic<bool> g_in_budget_shed{false};
+std::atomic<bool> g_spawn_gate{false};
+
+int count_live_procs(int* shedding = nullptr) {
+  int live = 0, dying = 0;
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs)
+    if (p.used && !p.exited) {
+      ++live;
+      if (p.budget_shed_ns != 0) ++dying;
+    }
+  if (shedding) *shedding = dying;
+  return live;
+}
+
+// Sheds idle non-core daemons and on-demand extensions when live guest processes exceed
+// target_live (active only when --max-procs N is set, 0 on standard Android).
+//
+// A shed daemon that something still uses is started again by launchd straight away, so
+// shedding it again the moment its grace runs out turns the budget into a kill-and-respawn
+// loop: hundreds of SIGKILLs a minute and a boot that never settles. Three things keep that
+// from happening:
+// - a process already sent SIGKILL (it stays live until its parent reaps it) is neither
+//   picked again nor counted as still to be shed, so one slot is never paid for twice;
+// - a program back within a minute of its last cooldown ending is in demand, and each such
+//   return doubles how long it is left alone (4 s, 8 s, ... up to 128 s), so what is used
+//   stays and what is not makes the room;
+// - an urgent shed (a spawn at the hard cap) still leaves a process 2 s to start, so nothing
+//   is killed before it answers what it was started for.
+// Only deferrable daemons and extensions (tiers 0 and 1) are shed just to keep headroom
+// below the soft cap; the others (tier 2) only to make room for a spawn at the hard cap, and
+// there the deferrable ones give their slot up after the base cooldown, whatever their
+// strikes, since a spawn launchd is waiting on matters more than wifid or accountsd.
+// First-boot daemons are shed only once all of them have stopped using CPU for 45 s.
+// When nothing can be shed the spawn is deferred (EAGAIN) and launchd tries it again later.
+// `for_boot_path`: the spawn is one SpringBoard or backboardd waits for, which may take the slot
+// of any process not serving them, busy or not (past its grace).
+int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool for_boot_path = false) {
+  if (!g || g->max_procs <= 0) return 0;
+  const int64_t now = steady_now_ns();
+  if (!urgent) {
+    static std::atomic<int64_t> last_ns{0};
+    int64_t last = last_ns.load();
+    if (now - last < 500000000LL) return 0;
+    if (!last_ns.compare_exchange_strong(last, now)) return 0;
+  }
+  // Serialize within this host process using a lock-free atomic flag (reset after fork) so
+  // concurrent launchd threads do not shed at once; across processes, budget_shed_ns (in
+  // the arena, set under the lock) keeps two shedders from taking the same victim.
+  if (g_in_budget_shed.exchange(true, std::memory_order_acquire)) return 0;
+  struct Release {
+    std::atomic<bool>& flag;
+    ~Release() { flag.store(false, std::memory_order_release); }
+  } release{g_in_budget_shed};
+
+  struct Victim {
+    int slot;
+    int32_t pid;
+    int32_t host;
+    int tier;
+    int64_t start_ns;
+    int64_t busy_ns;  // first-boot daemons: when it last used CPU
+    char path[256];
+  };
+  static thread_local Victim victims[kMaxProcs];
+  // Why nothing could be shed for a spawn someone waits for (logged now and then): the
+  // candidates each reason kept.
+  char why_waited[160] = {}, why_grace[160] = {}, why_cool[160] = {}, why_boot[160] = {};
+  auto note = [](char* list, const char* path) {
+    const char* b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    const size_t len = strlen(list);
+    if (len + strlen(b) + 2 < 160) snprintf(list + len, 160 - len, "%s%s", len ? "," : "", b);
+  };
+  const pid_t my_host = getpid();
+  int live = 0;
+  int shedding = 0;
+  int n = 0;
+  {
+    shm::Hold h(g->lock);
+    for (int k = 0; k < kMaxProcs; ++k) {
+      const Proc& p = g->procs[k];
+      if (!p.used || p.exited) continue;
+      ++live;
+      if (p.budget_shed_ns != 0) {
+        ++shedding;
+        continue;
+      }
+      if (p.host_pid <= 0 || p.pid == 1 || p.host_pid == my_host) continue;
+      const std::string_view gp(p.path);
+      if (gp.empty()) continue;
+      int tier = -1;
+      const size_t slash = gp.rfind('/');
+      const std::string_view base = slash == std::string_view::npos ? gp : gp.substr(slash + 1);
+      // XNU's idle deferral: a daemon just started, or just clean again, is not idle yet (it is
+      // clean until its first request makes it dirty), so jetsam leaves it 10 s.
+      constexpr int64_t kIdleDeferralNs = 10000000000LL;
+      const bool clean = (p.dirty & (kDirtyTracked | kDirtyIdleExit | kDirtyIsDirty | kDirtyLaunching)) ==
+                             (kDirtyTracked | kDirtyIdleExit) &&
+                         p.clean_since_ns > 0 && now - p.clean_since_ns >= kIdleDeferralNs &&
+                         p.start_steady_ns > 0 && now - p.start_steady_ns >= kIdleDeferralNs;
+      if (clean && !is_budget_core_daemon(p.path)) {
+        // Tracked, allows idle exit, clean and launched: it holds no transaction, which is what
+        // XNU's jetsam takes first, and launchd starts it again when it is asked for.
+        tier = 0;
+      } else if (base == "xpcproxy") {
+        // Protect fresh in-flight xpcproxy spawns for 20 s; reclaim only if stalled.
+        const int64_t age_ns = p.start_steady_ns > 0 ? (now - p.start_steady_ns) : 0;
+        if (age_ns < 20000000000LL) continue;
+        tier = 0;
+      } else if (gp.find(".appex/") != std::string_view::npos) {
+        tier = 0;
+      } else if (is_budget_deferrable_daemon(p.path)) {
+        tier = 1;
+      } else if (is_budget_firstboot_daemon(p.path)) {
+        // First-boot migration/registration daemons (datamigrator, installd, ...) are the
+        // path past the Apple logo: a fresh Data volume takes minutes to migrate, and each
+        // kill starts the work over. They are shed only once all of them have been idle
+        // (no CPU) for a while: decided below, from their CPU time.
+        tier = 3;
+      } else if (!is_budget_core_daemon(p.path) && gp.find(".app/") == std::string_view::npos) {
+        tier = 2;
+      } else {
+        continue;
+      }
+      victims[n].slot = k;
+      victims[n].pid = p.pid;
+      victims[n].host = p.host_pid;
+      victims[n].tier = tier;
+      victims[n].start_ns = p.start_steady_ns;
+      victims[n].busy_ns = 0;
+      snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
+      ++n;
+    }
+  }
+  const int need = live - shedding - target_live;
+  if (need <= 0 || n == 0) return 0;
+
+  // A process with messages waiting for it (queued in the last 30 s) is answering someone, or
+  // about to: one that launchd has just started for a client, whose messages came along with
+  // the service ports, among them. Shedding it gives that client nothing but a longer wait,
+  // and launchd would start it again for the same messages (two daemons a client each waits
+  // for took each other's slot in turn that way). But only while it reads them: one whose
+  // oldest message has waited 15 s unread is stuck, most often on a service that has no slot
+  // because it holds one (wifid waiting on a daemon that cannot start), so its slot goes. Its
+  // messages go back to launchd with its ports (MACH_NOTIFY_PORT_DESTROYED), which starts it
+  // again for them later. A stalled xpcproxy is no one's answer.
+  {
+    constexpr int64_t kWaitingNs = 30000000000LL;
+    constexpr int64_t kStuckNs = 15000000000LL;
+    int32_t vip[4];
+    const int nvip = boot_path_pids(vip, 4);
+    int kept = 0;
+    for (int i = 0; i < n; ++i) {
+      const std::string_view vp(victims[i].path);
+      const bool proxy = vp.size() >= 8 && vp.substr(vp.size() - 8) == "xpcproxy";
+      int64_t oldest = 0;
+      int from_vip = 0;
+      const int recent = proxy ? 0 : ipc::waiting_for(victims[i].pid, now - kWaitingNs, &oldest, vip, nvip, &from_vip);
+      const bool appex = vp.find(".appex/") != std::string_view::npos;
+      // Serving SpringBoard or backboardd: kept, always. Otherwise a process reading its
+      // messages is kept too, except from a spawn the boot path waits for, and an extension
+      // never is (widgets are not what the Apple logo waits on).
+      const bool draining = recent > 0 && !(oldest > 0 && now - oldest >= kStuckNs);
+      if (from_vip > 0 || (draining && !for_boot_path && !appex)) {
+        note(why_waited, victims[i].path);
+        continue;
+      }
+      victims[kept++] = victims[i];
+    }
+    n = kept;
+  }
+
+  // The first-boot daemons work together (datamigrator waits on installd, which waits on its
+  // helper), so they are judged as one: while any of them has used CPU in the last 45 s none
+  // is shed; once all have been idle that long, migration is over and their slots are as
+  // free as a deferrable daemon's (after a boot that migrated nothing they sit idle from the
+  // start, holding six of the few slots SpringBoard has).
+  constexpr int64_t kFirstbootIdleNs = 45000000000LL;
+  int64_t firstboot_busy_ns = 0;
+  bool any_firstboot = false;
+  for (int i = 0; i < n; ++i) {
+    if (victims[i].tier != 3) continue;
+    any_firstboot = true;
+    uint64_t ticks = 0;
+    const bool have = host_cpu_ticks(victims[i].host, &ticks);
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[victims[i].slot];
+    if (!p.used || p.exited || p.pid != victims[i].pid || p.host_pid != victims[i].host) continue;
+    if (!have || ticks != p.budget_cpu_ticks || p.budget_busy_ns == 0) {
+      p.budget_cpu_ticks = ticks;
+      p.budget_busy_ns = now;  // first look, or it ran since the last one
+    }
+    firstboot_busy_ns = std::max(firstboot_busy_ns, p.budget_busy_ns);
+    victims[i].busy_ns = p.budget_busy_ns;
+  }
+  if (any_firstboot) {
+    const bool idle = now - firstboot_busy_ns >= kFirstbootIdleNs;
+    // For a spawn someone waits for (force), one that has itself used no CPU for 30 s and has
+    // no messages waiting (above) is doing nothing: its slot serves the waiting client better.
+    constexpr int64_t kFirstbootOwnIdleNs = 30000000000LL;
+    int kept = 0;
+    for (int i = 0; i < n; ++i) {
+      if (victims[i].tier == 3) {
+        if (!idle && !(force && victims[i].busy_ns > 0 && now - victims[i].busy_ns >= kFirstbootOwnIdleNs)) {
+          note(why_boot, victims[i].path);
+          continue;
+        }
+        victims[i].tier = 1;
+      }
+      victims[kept++] = victims[i];
+    }
+    n = kept;
+  }
+  auto explain = [&](int killed) {
+    if (!force || killed > 0) return;
+    static std::atomic<int64_t> last_ns{0};
+    int64_t prev = last_ns.load();
+    if (now - prev < 10000000000LL || !last_ns.compare_exchange_strong(prev, now)) return;
+    logf("ikernel: proc-budget: nothing to shed [live %d, shedding %d]: messages waiting [%s], starting [%s], "
+         "cooling down [%s], first-boot work [%s]",
+         live, shedding, why_waited, why_grace, why_cool, why_boot);
+  };
+  if (n == 0) {
+    explain(0);
+    return 0;
+  }
+
+  // Sort by (tier asc, start_ns asc) so oldest extensions/daemons are shed first.
+  for (int i = 1; i < n; ++i) {
+    Victim cur = victims[i];
+    int j = i - 1;
+    while (j >= 0 && (victims[j].tier > cur.tier ||
+                      (victims[j].tier == cur.tier && victims[j].start_ns > cur.start_ns))) {
+      victims[j + 1] = victims[j];
+      --j;
+    }
+    victims[j + 1] = cur;
+  }
+
+  const bool critical = force || (urgent && live >= g->max_procs + 2);
+  constexpr int64_t kCooldownBaseNs = 4000000000LL;   // left alone 4 s after a first shed
+  constexpr int kMaxStrikes = 5;                       // ... doubling up to 4 s << 5 = 128 s
+  constexpr int64_t kReturnWindowNs = 60000000000LL;   // back within this of its cooldown: in demand
+  constexpr int64_t kCriticalGraceNs = 2000000000LL;
+
+  int killed = 0;
+  for (int i = 0; i < n && killed < need; ++i) {
+    const Victim& v = victims[i];
+    if (!critical && v.tier >= 2) break;  // sorted by tier: headroom alone never costs tier 2
+    const int64_t age_ns = v.start_ns > 0 ? (now - v.start_ns) : 0;
+    int64_t grace_ns = v.tier == 0 ? 3000000000LL : v.tier == 1 ? 5000000000LL : 15000000000LL;
+    if (critical && grace_ns > kCriticalGraceNs) grace_ns = kCriticalGraceNs;
+    if (age_ns < grace_ns) {
+      note(why_grace, v.path);
+      continue;
+    }
+
+    uint64_t vh = 1469598103934665603ull;
+    for (const char* s = v.path; *s; ++s) {
+      vh ^= static_cast<uint8_t>(*s);
+      vh *= 1099511628211ull;
+    }
+    if (vh == 0) vh = 1;
+    int strikes = 0;
+    {
+      shm::Hold h(g->lock);
+      Proc& p = g->procs[v.slot];
+      if (!p.used || p.exited || p.pid != v.pid || p.host_pid != v.host || p.budget_shed_ns != 0)
+        continue;  // gone, or another process shed it meanwhile
+      BudgetShed* rec = nullptr;
+      BudgetShed* oldest = &g->budget_shed[0];
+      for (BudgetShed& r : g->budget_shed) {
+        if (r.hash == vh) {
+          rec = &r;
+          break;
+        }
+        if (r.at_ns < oldest->at_ns) oldest = &r;  // unused entries (at_ns 0) go first
+      }
+      if (rec) {
+        const int64_t cooldown_ns = kCooldownBaseNs << rec->strikes;
+        const int64_t since_ns = now - rec->at_ns;
+        // Still in its cooldown: what launchd started again is wanted. At the hard cap a
+        // stalled spawn or an extension (tier 0) may be taken back at once, and a deferrable
+        // daemon (tier 1) after the base cooldown.
+        const int64_t floor_ns = !critical ? cooldown_ns : v.tier == 0 ? 0 : v.tier == 1 ? kCooldownBaseNs : cooldown_ns;
+        if (since_ns < floor_ns) {
+          note(why_cool, v.path);
+          continue;
+        }
+        strikes = since_ns < cooldown_ns + kReturnWindowNs ? std::min(rec->strikes + 1, kMaxStrikes) : 0;
+      } else {
+        rec = oldest;
+        rec->hash = vh;
+      }
+      rec->at_ns = now;
+      rec->strikes = strikes;
+      p.budget_shed_ns = now;
+    }
+    if (::kill(v.host, SIGKILL) != 0) {
+      shm::Hold h(g->lock);
+      Proc& p = g->procs[v.slot];
+      if (p.used && p.pid == v.pid && p.host_pid == v.host) p.budget_shed_ns = 0;
+      continue;
+    }
+    ++killed;
+    logf("ikernel: proc-budget: shed pid %d (%s, host %d, tier %d, age %lld s, strike %d, next cooldown %lld s) "
+         "[live %d, shedding %d, target %d, cap %d]",
+         v.pid, v.path, v.host, v.tier, static_cast<long long>(age_ns / 1000000000LL), strikes,
+         static_cast<long long>((kCooldownBaseNs << strikes) / 1000000000LL), live, shedding + killed,
+         target_live, g->max_procs);
+  }
+  explain(killed);
+  return killed;
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -570,14 +1165,7 @@ void shed_under_pressure() {
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
   long total_kb = 0, avail_kb = 0;
-  if (FILE* f = fopen("/proc/meminfo", "r")) {
-    char line[128];
-    while (fgets(line, sizeof line, f)) {
-      if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) continue;
-      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
-    }
-    fclose(f);
-  }
+  read_proc_meminfo(&total_kb, nullptr, &avail_kb, nullptr, nullptr);
   if (total_kb <= 0) return;
   long pct = avail_kb * 100 / total_kb;
   if (pct < 0) pct = 0;
@@ -666,7 +1254,7 @@ void shed_under_pressure() {
 // every process that has children, it marks those that have died exited (EVFILT_PROC
 // then tells the guest, which reaps them) and ends their tasks. Returns whether this
 // process has children that run.
-bool poll_children() {
+bool poll_children_status() {
   struct Child { int slot; pid_t host; int32_t pid; };
   static thread_local Child kids[kMaxProcs];
   int n = 0;
@@ -703,9 +1291,195 @@ bool poll_children() {
     torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
   }
-  if (self().pid == 1) shed_under_pressure();
   return running;
 }
+
+// Detects an xpcproxy child stuck inside exec_image() (not intentionally held by
+// POSIX_SPAWN_START_SUSPENDED) for >12 s, dumps its host stack via SIGPWR for root-cause
+// diagnosis, and terminates it so launchd can respawn the daemon instead of stalling boot.
+void check_stalled_xpcproxy() {
+  if (!g || g->max_procs <= 0) return;
+  const int64_t now = steady_now_ns();
+  static std::atomic<int64_t> last_ns{0};
+  int64_t last = last_ns.load();
+  if (now - last < 2000000000LL) return;
+  if (!last_ns.compare_exchange_strong(last, now)) return;
+
+  struct Stalled { int32_t pid; pid_t host; int32_t suspend; int64_t age_ms; };
+  Stalled found[8];
+  int nf = 0;
+  {
+    shm::Hold h(g->lock);
+    for (auto& p : g->procs) {
+      if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
+      if (strcmp(p.path, "/usr/libexec/xpcproxy") != 0) continue;
+      const int64_t age_ns = p.start_steady_ns > 0 ? (now - p.start_steady_ns) : 0;
+      if (age_ns < 12000000000LL) continue;
+      const int32_t susp = __atomic_load_n(&p.suspend_count, __ATOMIC_ACQUIRE);
+      if (nf < 8) found[nf++] = {p.pid, p.host_pid, susp, age_ns / 1000000LL};
+    }
+  }
+  for (int i = 0; i < nf; ++i) {
+    logf("ikernel: stalled xpcproxy pid %d (host %d, age %lld ms, suspend=%d) -- dumping host stack",
+         found[i].pid, found[i].host, (long long)found[i].age_ms, found[i].suspend);
+    ::kill(found[i].host, SIGPWR);
+  }
+  if (nf > 0) {
+    usleep(100000);
+    for (int i = 0; i < nf; ++i) ::kill(found[i].host, SIGKILL);
+  }
+}
+
+bool poll_children() {
+  bool running = poll_children_status();
+  if (self().pid == 1) {
+    shed_under_pressure();
+    check_stalled_xpcproxy();
+    if (g->max_procs > 0 && shed_for_proc_budget(g->max_procs, false) > 0) {
+      usleep(10000);
+      running = poll_children_status();
+    }
+  }
+  return running;
+}
+
+namespace {
+
+struct SpawnGateGuard {
+  bool held = false;
+  void lock() {
+    while (g_spawn_gate.exchange(true, std::memory_order_acquire)) usleep(2000);
+    held = true;
+  }
+  void release() {
+    if (held) {
+      held = false;
+      g_spawn_gate.store(false, std::memory_order_release);
+    }
+  }
+  ~SpawnGateGuard() { release(); }
+};
+
+// Enforces a hard live-process ceiling (g->max_procs + 2, strictly below Android's 32-proc
+// PhantomProcessList limit) while holding SpawnGateGuard so concurrent launchd spawn threads
+// cannot burst past the ceiling together.
+//
+// `demand`: messages waiting at the service ports launchd hands the job it starts (its watch
+// ports), since `demand_since_ns`. Each is a client that waits for this process to start (an
+// XPC connection's first message, with the client's synchronous request queued behind it), so
+// such a spawn makes room at once, whatever its program: it is what boot waits on. Spawns
+// nobody waits for (an extension, a daemon launchd starts at load or for an event) take only a
+// free slot, unless one has waited a minute.
+bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullptr, int demand = 0,
+                                     int64_t demand_since_ns = 0, int boot_demand = 0) {
+  if (!g || g->max_procs <= 0) return true;
+  const int hard_cap = g->max_procs + 2;
+  if (self().pid == 1) poll_children_status();
+  int live = count_live_procs();
+  // Below the hard cap a spawn costs nothing: poll_children trims back to the soft cap as
+  // processes outlive their grace. Shedding down to the soft cap here instead made every
+  // spawn past it cost a kill, whose victim launchd then started again (an endless loop).
+  if (live < hard_cap) return true;
+
+  const char* label = argv && argv[0] && argv[1] ? argv[1] : (what ? what : "fork");
+  if (demand > 0) {
+    const int64_t waited = demand_since_ns > 0 ? steady_now_ns() - demand_since_ns : 0;
+    logf("ikernel: proc-budget: %s is waited for (%d message%s, %d from SpringBoard or backboardd, oldest %lld s): "
+         "making room", label, demand, demand == 1 ? "" : "s", boot_demand, static_cast<long long>(waited / 1000000000LL));
+  } else if (is_deferrable_spawn(what, argv)) {
+    // A deferrable daemon or an extension nobody waits for yet takes a free slot only, but
+    // not forever: what launchd has asked for for a minute may make room.
+    const char* key = argv && argv[0] && argv[1] ? argv[1] : (what ? what : "fork");
+    uint64_t kh = 1469598103934665603ull;
+    for (const char* s = key; *s; ++s) {
+      kh ^= static_cast<uint8_t>(*s);
+      kh *= 1099511628211ull;
+    }
+    if (kh == 0) kh = 1;
+    constexpr int64_t kAgeNs = 60000000000LL;    // waited this long: may make room
+    constexpr int64_t kStaleNs = 20000000000LL;  // not asked for this long: starts over
+    const int64_t now = steady_now_ns();
+    int64_t waited_ns = 0;
+    {
+      shm::Hold h(g->lock);
+      BudgetWait* w = nullptr;
+      BudgetWait* oldest = &g->budget_wait[0];
+      for (BudgetWait& e : g->budget_wait) {
+        if (e.hash == kh) {
+          w = &e;
+          break;
+        }
+        if (e.last_ns < oldest->last_ns) oldest = &e;
+      }
+      if (!w) {
+        w = oldest;
+        w->hash = kh;
+        w->first_ns = now;
+      } else if (now - w->last_ns > kStaleNs) {
+        w->first_ns = now;
+      }
+      w->last_ns = now;
+      waited_ns = now - w->first_ns;
+    }
+    if (waited_ns < kAgeNs) {
+      logf("ikernel: proc-budget: deferred spawn of %s%s%s (deferrable: waits for a free slot; live %d, cap %d)",
+           what ? what : "fork", argv && argv[0] && argv[1] ? " " : "", argv && argv[0] && argv[1] ? argv[1] : "",
+           live, hard_cap);
+      return false;
+    }
+    logf("ikernel: proc-budget: %s waited %lld s for a slot: making room", key,
+         static_cast<long long>(waited_ns / 1000000000LL));
+  }
+
+  // At the hard cap: make room for this one, then give what was shed a moment to end (a
+  // SIGKILLed process stays live until its parent reaps it, which can take a while for a
+  // process with a large address space).
+  for (int attempt = 0; attempt < 3 && live >= hard_cap; ++attempt) {
+    const int shed = shed_for_proc_budget(hard_cap - 1, true, attempt > 0 || demand > 0, boot_demand > 0);
+    int shedding = 0;
+    live = count_live_procs(&shedding);
+    if (shed == 0 && shedding == 0) break;  // nothing will end: defer this spawn
+    for (int w = 0; w < 10 && live >= hard_cap; ++w) {
+      usleep(10000);
+      if (self().pid == 1) poll_children_status();
+      live = count_live_procs();
+    }
+  }
+  if (live >= hard_cap) {
+    // Which program waits: for xpcproxy, its arguments name the job launchd is starting.
+    char args[256] = {};
+    if (argv) {
+      size_t pos = 0;
+      for (int i = 0; argv[i] && i < 4; ++i) {
+        int w = snprintf(args + pos, sizeof args - pos, " %s", argv[i]);
+        if (w <= 0 || pos + static_cast<size_t>(w) >= sizeof args) break;
+        pos += static_cast<size_t>(w);
+      }
+    }
+    logf("ikernel: proc-budget: deferred spawn of %s%s%s%s (live %d, cap %d)", what ? what : "fork",
+         args[0] ? " [" : "", args[0] ? args + 1 : "", args[0] ? "]" : "", live, hard_cap);
+    static std::atomic<int64_t> last_snap_ns{0};
+    const int64_t now = steady_now_ns();
+    int64_t prev = last_snap_ns.load();
+    if (now - prev >= 10000000000LL && last_snap_ns.compare_exchange_strong(prev, now)) {
+      char list[512] = {};
+      size_t pos = 0;
+      shm::Hold h(g->lock);
+      for (const auto& p : g->procs) {
+        if (!p.used || p.exited) continue;
+        const char* base = strrchr(p.path, '/');
+        int w = snprintf(list + pos, sizeof list - pos, "%s%s", pos ? "," : "", base ? base + 1 : p.path);
+        if (w > 0 && pos + static_cast<size_t>(w) < sizeof list) pos += static_cast<size_t>(w);
+      }
+      logf("ikernel: proc-budget: hard cap %d reached (live=%d, deferring %s): [%s]",
+           hard_cap, live, what ? what : "fork", list);
+    }
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
@@ -845,6 +1619,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   int32_t pid;
   int slot;   // the child's task
   int pslot;  // its process table slot
+  SpawnGateGuard spawn_gate;
   if (setexec) {
     pid = self().pid;
     slot = self().task;
@@ -859,6 +1634,69 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
     }
   } else {
+    if (g->max_procs > 0) {
+      // Widget extensions, on a host with a process budget: chronod starts each of them over
+      // and over (for its timeline, its descriptors, every widget on the Home Screen), each
+      // one a process the slots cannot hold, so the budget's refusals cost launchd a retry
+      // every few seconds for each, and the widgets stay blank anyway. Refused as a code
+      // signature would be, which launchd and RunningBoard take as final for the launch.
+      {
+        const std::string_view gp(gpath);
+        const size_t appex = gp.find(".appex/");
+        if (appex != std::string_view::npos) {
+          const size_t start = gp.rfind('/', appex);
+          const std::string_view bundle = gp.substr(start == std::string_view::npos ? 0 : start + 1,
+                                                    appex - (start == std::string_view::npos ? 0 : start + 1));
+          if (bundle.find("Widget") != std::string_view::npos) {
+            uint64_t h = 1469598103934665603ull;
+            for (char ch : bundle) {
+              h ^= static_cast<uint8_t>(ch);
+              h *= 1099511628211ull;
+            }
+            static thread_local uint64_t said[64];
+            bool seen = false;
+            for (uint64_t x : said) seen = seen || x == h;
+            if (!seen) {
+              for (uint64_t& x : said)
+                if (!x) { x = h; break; }
+              logf("ikernel: proc-budget: widget extension %.*s not started (no slots for widgets)",
+                   static_cast<int>(bundle.size()), bundle.data());
+            }
+            for (char** s = argv; *s; ++s) free(*s);
+            for (char** s = envp; *s; ++s) free(*s);
+            free(argv);
+            free(envp);
+            return trap::Sys::fail(d::EPERM_);
+          }
+        }
+      }
+      // The job's service ports (PSPA_IMP_WATCHPORTS, which launchd passes for importance
+      // donation): messages waiting there are clients waiting for this process.
+      int demand = 0, boot_demand = 0;
+      int64_t demand_since = 0;
+      if (pa) {
+        static thread_local uint32_t watch[1024];
+        int nwatch = 0, count = 0;
+        memcpy(&count, reinterpret_cast<uint8_t*>(pa) + 4, 4);
+        for (int i = 0; i < count && i < 4096 && nwatch < 1024; ++i) {
+          const uint8_t* act = reinterpret_cast<const uint8_t*>(pa) + 8 + i * 24;
+          int type;
+          memcpy(&type, act, 4);
+          if (type == 3) memcpy(&watch[nwatch++], act + 8, 4);
+        }
+        int32_t vip[4];
+        const int nvip = nwatch ? boot_path_pids(vip, 4) : 0;
+        if (nwatch) demand = ipc::queued_at(watch, nwatch, &demand_since, vip, nvip, &boot_demand);
+      }
+      spawn_gate.lock();
+      if (!ensure_proc_budget_before_spawn(gpath, argv, demand, demand_since, boot_demand)) {
+        for (char** s = argv; *s; ++s) free(*s);
+        for (char** s = envp; *s; ++s) free(*s);
+        free(argv);
+        free(envp);
+        return trap::Sys::fail(d::EAGAIN_);
+      }
+    }
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
     shm::Hold h(g->lock);
     pslot = -1;
@@ -880,6 +1718,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
     p.start_abstime = commpage::absolute_time();
+    p.start_steady_ns = steady_now_ns();
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -912,6 +1751,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           g->procs[pslot].asid = static_cast<int32_t>(asid);
         }
       } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
+      else if (type == 3) {}  // PSPA_IMP_WATCHPORTS: importance only (and the budget's demand, above)
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
   }
@@ -927,6 +1767,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (host < 0) {
     int e = errno;
     discard_child(pslot, slot, pid, 0);
+    spawn_gate.release();
     return finish(trap::Sys::fail(d::err(e)));
   }
   if (host > 0) {
@@ -935,6 +1776,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       Proc& p = g->procs[pslot];
       if (p.used && p.pid == pid) p.host_pid = host;
     }
+    spawn_gate.release();
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
       if (pr.err) {
@@ -955,6 +1797,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 
   // Child (or exec in place).
   if (!setexec) {
+    spawn_gate.release();
     g_self = pslot;
     {
       shm::Hold h(g->lock);
@@ -963,6 +1806,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     ipc::become_task(slot);
     threads::reset_after_fork();
     g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
+    g_in_budget_shed.store(false, std::memory_order_relaxed);
     kevent::reset_after_fork();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
@@ -1059,6 +1903,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 // Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
 trap::Sys fork() {
   if (!may_fork()) return trap::Sys::fail(d::EPERM_);
+  SpawnGateGuard spawn_gate;
+  if (g->max_procs > 0) {
+    spawn_gate.lock();
+    if (!ensure_proc_budget_before_spawn(self().path)) return trap::Sys::fail(d::EAGAIN_);
+  }
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
   int32_t pid;
   int slot, pslot = -1;
@@ -1082,6 +1931,7 @@ trap::Sys fork() {
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
     p.start_abstime = commpage::absolute_time();
+    p.start_steady_ns = steady_now_ns();
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -1095,15 +1945,18 @@ trap::Sys fork() {
   if (host < 0) {
     int e = errno;
     discard_child(pslot, slot, pid, 0);
+    spawn_gate.release();
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
     shm::Hold h(g->lock);
     Proc& p = g->procs[pslot];
     if (p.used && p.pid == pid) p.host_pid = host;
+    spawn_gate.release();
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
+  spawn_gate.release();
   g_self = pslot;
   {
     shm::Hold h(g->lock);
@@ -1112,6 +1965,7 @@ trap::Sys fork() {
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
+  g_in_budget_shed.store(false, std::memory_order_relaxed);
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();

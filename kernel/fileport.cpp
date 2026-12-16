@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "fileport.h"
+#include "census.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "compat/host_caps.h"
 #include "ipc.h"
 #include "kevent.h"
 #include "log.h"
@@ -165,6 +167,26 @@ int peek_file(int socket) {
   int fd = r.fds[0];
   r.fds[0] = -1;
   if (fd < 0) errno = EBADF;
+  return fd;
+}
+
+// Called with table->lock held for shared[slot] when MSG_PEEK drops SCM_RIGHTS
+// (e.g., HarmonyOS NEXT / DroiTong). Dequeues via normal recvmsg and immediately
+// re-enqueues the descriptor onto shared[slot].send before returning it, so the
+// queue stays populated without ever closing the guest's regular file fd.
+int peek_shared_file(unsigned slot) {
+  if (compat::caps().has_scm_rights_peek) return peek_file(shared[slot].receive);
+  Received r;
+  if (!r.read(shared[slot].receive, MSG_CMSG_CLOEXEC | MSG_DONTWAIT)) return -1;
+  int fd = r.fds[0];
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
+  if (!send_packet(shared[slot].send, r.packet, fd, -1, MSG_DONTWAIT)) {
+    logf("fileport: failed to re-enqueue shared slot %u: errno %d", slot, errno);
+  }
+  r.fds[0] = -1;
   return fd;
 }
 
@@ -366,7 +388,10 @@ uint64_t keep(int fd) {
     return 0;
   }
   std::lock_guard<std::mutex> lock(local_lock);
-  int copy = queued ? queue_file(fd) : fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
+  // Overflow private queues rely on MSG_PEEK with SCM_RIGHTS; on hosts where MSG_PEEK
+  // strips SCM_RIGHTS, fall back to standard dup + pidfd_getfd/relay for overflow slots.
+  const bool overflow_queued = queued && compat::caps().has_scm_rights_peek;
+  int copy = overflow_queued ? queue_file(fd) : fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
   if (copy < 0) return 0;
   uint64_t key = 0;
   {
@@ -377,7 +402,7 @@ uint64_t keep(int fd) {
       auto& e = table->entries[slot];
       if (e.key) continue;
       key = next * kSlots + slot;
-      e = {key, getpid(), copy, task, queued};
+      e = {key, getpid(), copy, task, overflow_queued};
       break;
     }
   }
@@ -393,7 +418,7 @@ uint64_t keep(int fd) {
     return 0;
   }
   owned.emplace(key, copy);
-  if (!queued) {
+  if (!overflow_queued) {
     kevent::socket_duplicated(fd, copy);
     trap::necp_duplicated(fd, copy, true, true);
   }
@@ -411,7 +436,7 @@ int copy(uint64_t key) {
       errno = EBADF;
       return -1;
     }
-    if (!e.owner) return peek_file(e.fd);
+    if (!e.owner) return peek_shared_file(static_cast<unsigned>(key % kSlots));
     // Keep the owner from recycling e.fd until the host has taken a reference.
     if (e.owner != getpid() && client < 0) remote = pidfd::duplicate(e.owner, e.fd);
   }
@@ -463,4 +488,14 @@ void port_gone(uint64_t key) {
   }
 }
 
+
+// The swap census: fileports whose file this process holds.
+void census(Census& c) {
+  long long owned = 0;
+  const pid_t me = getpid();
+  if (table)
+    for (unsigned i = 0; i < kSlots; ++i)
+      if (table->entries[i].key && table->entries[i].owner == me) ++owned;
+  c.add("fileports_held", owned);
+}
 }  // namespace idroid::fileport

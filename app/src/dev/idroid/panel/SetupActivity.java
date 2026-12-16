@@ -113,6 +113,7 @@ public final class SetupActivity extends Activity {
         else if (DownloadService.running()) step = Step.FIRMWARE;
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
         else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
+        dev.idroid.panel.compat.HostCapabilities.warmUp(this);
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
@@ -207,6 +208,7 @@ public final class SetupActivity extends Activity {
         text(body, getText(R.string.welcome_note), 13, GREY);
         // Until the switch is made the app is still the device before: Start waits for it, or
         // the steps that follow would be that one's.
+        button(body, "Host compatibility probe", v -> dev.idroid.panel.compat.HostProbe.showDialog(this));
         next.setEnabled(!switching);
     }
 
@@ -283,7 +285,7 @@ public final class SetupActivity extends Activity {
         text(body, getText(R.string.device_body), 16, WHITE);
         boolean ok = true;
 
-        Setup.CpuCheck cpu = Setup.checkCpu();
+        Setup.CpuCheck cpu = Setup.checkCpu(this);
         String missing = cpu.missingRequired;
         ok &= missing == null;
         if (missing != null) {
@@ -295,7 +297,7 @@ public final class SetupActivity extends Activity {
             item(R.string.device_cpu, getString(R.string.device_cpu_ok), GREEN);
         }
 
-        boolean kernel = Setup.kernelOk(cpu.pauth);
+        boolean kernel = Setup.kernelOk(this, cpu.pauth);
         ok &= kernel;
         String release = Setup.kernelRelease();
         String shortRelease = release.split("-")[0];
@@ -304,7 +306,10 @@ public final class SetupActivity extends Activity {
             kernelText = getString(R.string.device_kernel_ok, shortRelease);
         else if (Boolean.TRUE.equals(cpu.pauth))
             kernelText = getString(R.string.device_kernel_bad_pac);
-        else
+        else if (Setup.kernelVersionOk(release, 4, 19)) {
+            String why = dev.idroid.panel.compat.HostCapabilities.get(this).failureReason();
+            kernelText = shortRelease + ": " + (why != null ? why : "host kernel check failed");
+        } else
             kernelText = getString(R.string.device_kernel_bad, shortRelease,
                     Setup.kernelMinVersion(cpu.pauth));
         item(R.string.device_kernel, kernelText, kernel ? GREEN : RED);
@@ -331,6 +336,7 @@ public final class SetupActivity extends Activity {
                     && FirmwareDownload.have(this) > 0)
                 button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
         }
+        button(body, "Host compatibility probe", v -> dev.idroid.panel.compat.HostProbe.showDialog(this));
         next.setEnabled(ok);
     }
 
@@ -445,12 +451,15 @@ public final class SetupActivity extends Activity {
             if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             String detail = Gpu.probeDetail(this, gpu);
             text(body, detail, 14, GREY);
-            Button copy = button(body, getString(R.string.gpu_copy), null);
+            LinearLayout row = new LinearLayout(this);
+            Button copy = button(row, getString(R.string.gpu_copy), null);
             copy.setOnClickListener(v -> {
                 getSystemService(ClipboardManager.class).setPrimaryClip(
                         ClipData.newPlainText(getString(R.string.gpu_title), detail));
                 copy.setText(R.string.phantom_copied);
             });
+            button(row, getString(R.string.settings_logs), v -> shareLogs());
+            body.addView(row);
         }
     }
 
@@ -464,6 +473,8 @@ public final class SetupActivity extends Activity {
             case NONE: item(R.string.phantom_item, getString(R.string.phantom_not_needed), GREEN); break;
             case OFF: item(R.string.phantom_item, getString(R.string.phantom_off), GREEN); break;
             case ADB: item(R.string.phantom_item, getString(R.string.phantom_adb_confirmed), GREEN); break;
+            case CONSTRAINED: item(R.string.phantom_item,
+                    "Container 32-process cap (lean process-budget mode active)", AMBER); break;
             case ON: item(R.string.phantom_item, getString(R.string.phantom_on), RED); break;
         }
         if (p == Setup.Phantom.ON) {
@@ -516,6 +527,7 @@ public final class SetupActivity extends Activity {
                 text(body, getString(R.string.vendor_hint), 13, GREY);
                 break;
             }
+        button(body, "Host compatibility probe", v -> dev.idroid.panel.compat.HostProbe.showDialog(this));
         next.setEnabled(p != Setup.Phantom.ON);
     }
 
@@ -561,8 +573,11 @@ public final class SetupActivity extends Activity {
             updateProgress();
             return;
         }
-        if (!DownloadService.running() && FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED)
+        if (!DownloadService.running() && FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED) {
             text(body, FirmwareInstall.status.error, 15, RED);
+            if (!FirmwareDownload.downloaded(this))
+                button(body, getString(R.string.settings_logs), v -> shareLogs());
+        }
         if (!DownloadService.running() && !FirmwareDownload.downloaded(this)
                 && FirmwareDownload.have(this) == 0 && Setup.storageOkLocal(this)) {
             button(body, getString(R.string.local_open), v -> {
@@ -591,6 +606,7 @@ public final class SetupActivity extends Activity {
                     FirmwareDownload.delete(this);
                     render();
                 });
+                button(body, getString(R.string.settings_logs), v -> shareLogs());
             }
             return;
         }
@@ -632,6 +648,33 @@ public final class SetupActivity extends Activity {
      * Gives up a paused or failed download: what has come so far is deleted, once the user says
      * so, and the download starts from nothing next time. Not while it runs: pause it first.
      */
+    private boolean sharingLogs;
+
+    private void shareLogs() {
+        if (sharingLogs) return;
+        sharingLogs = true;
+        android.widget.Toast.makeText(this, R.string.logs_collecting, android.widget.Toast.LENGTH_SHORT).show();
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            java.io.File zip = null;
+            String error = null;
+            try {
+                zip = LogShare.collect(app);
+            } catch (java.io.IOException | RuntimeException e) {
+                error = String.valueOf(e.getMessage());
+            }
+            final java.io.File z = zip;
+            final String err = error;
+            runOnUiThread(() -> {
+                sharingLogs = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (z != null) LogShare.share(this, z);
+                else android.widget.Toast.makeText(this, getString(R.string.logs_failed, err),
+                        android.widget.Toast.LENGTH_LONG).show();
+            });
+        }, "setup-logs").start();
+    }
+
     private void cancelDownload() {
         new android.app.AlertDialog.Builder(this)
                 .setTitle(getString(R.string.firmware_cancel))

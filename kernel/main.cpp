@@ -14,6 +14,8 @@
 #include <string>
 
 #include "battery.h"
+#include "compat/host_caps.h"
+#include "compat/host_probe.h"
 #include "darwin.h"
 #include "fileport.h"
 #include "sensors.h"
@@ -80,6 +82,16 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && strcmp(argv[1], "--probe-host") == 0) {
+    return idroid::compat::run_host_probe(argc >= 3 ? argv[2] : nullptr);
+  }
+  if (argc >= 2 && strcmp(argv[1], "--check-caps") == 0) {
+    return idroid::compat::run_check_caps();
+  }
+  // The app's log sharing sends the dump signal (SIGPWR) to every ikernel process. Until
+  // install_signal_handlers() takes it over, its default action would end the process, so a
+  // boot only just started (launchd at 0 s) died of being asked for its stacks.
+  signal(SIGPWR, SIG_IGN);
   {
     struct sigaction sa{};
     sa.sa_sigaction = host_rejects_syscall;
@@ -95,6 +107,7 @@ int main(int argc, char** argv) {
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
+  int max_procs = 0;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -128,6 +141,7 @@ int main(int argc, char** argv) {
       probe_add(addr, hits, reg, off, off2);
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--max-procs") && i + 1 < argc) max_procs = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
@@ -174,6 +188,8 @@ int main(int argc, char** argv) {
   rlimit was, files;
   bool have_limits = fileport::raise_open_files(was, files);
   log_init();
+  compat::init_caps();
+  (void)commpage::ncpu();  // cache host CPU count before any threads/forks exist
   if (!have_limits) logf("ikernel: cannot read open-file limit");
   else if (files.rlim_cur != was.rlim_cur || files.rlim_cur <= fileport::kPrivate)
     logf("ikernel: open files per process: %llu, was %llu%s",
@@ -231,6 +247,7 @@ int main(int argc, char** argv) {
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  if (max_procs > 0) proc::set_max_procs(max_procs);
   fileport::init();
   memobj::init();
   iosurface::init();

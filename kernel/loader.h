@@ -46,6 +46,9 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
+// When hardware PAC keys remain active without PR_PAC_SET_ENABLED_KEYS, proactively
+// rewrites PAuth + HINT-space PAC instructions in a writable Mach-O image's code sections.
+void rewrite_pauth_image(uint64_t header, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 

@@ -2,6 +2,8 @@
 
 #include "mig.h"
 
+#include "commpage.h"
+
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -174,13 +176,7 @@ class Reply {
   bool complex_ = false;
 };
 
-int ncpu() {
-  static const int cached = [] {
-    long n = sysconf(_SC_NPROCESSORS_CONF);
-    return n > 0 ? static_cast<int>(n) : 1;
-  }();
-  return cached;
-}
+int ncpu() { return commpage::ncpu(); }
 
 // mach/processor_info.h and mach/machine.h: four cumulative natural_t
 // counters per processor, in user, system, idle, nice order.

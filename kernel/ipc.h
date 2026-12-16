@@ -147,6 +147,27 @@ struct MsgArgs {
 };
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 
+// The last message this thread sent to a port (not a kernel object), for the stack dump: a
+// thread waiting on a reply is waiting on whoever holds that port's receive right.
+struct LastSend {
+  int64_t at_ns;      // CLOCK_MONOTONIC when it was sent (0: none yet)
+  int32_t recv_pid;   // guest pid holding the receive right then (-1: none or in transit)
+  uint32_t msg_id;    // msgh_id
+  uint32_t backlog;   // messages queued on the port right after this one went in
+};
+const LastSend& last_send();
+
+// The process budget's view of who waits for whom (proc.cpp). Messages waiting at the receive
+// rights `names` of the calling task, such as the service ports launchd passes as a job's watch
+// ports when it starts it: how many, and when the oldest was queued (CLOCK_MONOTONIC ns, 0: none).
+// `from_senders`: of those, how many one of the guest pids `senders` sent.
+int queued_at(const uint32_t* names, int n, int64_t* oldest_ns, const int32_t* senders = nullptr,
+              int nsenders = 0, int* from_senders = nullptr);
+// Messages queued since `since_ns` at the receive rights of guest pid `pid`, waiting to be read,
+// and when the oldest message of any age still unread there was queued (0: none).
+int waiting_for(int32_t pid, int64_t since_ns, int64_t* oldest_ns = nullptr, const int32_t* senders = nullptr,
+                int nsenders = 0, int* from_senders = nullptr);
+
 // Sends a message the kernel built (a MIG reply, a notification, a timer expiry) to
 // `port_name` in the task's space with `disposition` (MOVE_SEND_ONCE, ...). `msg` is a
 // complete message with header; port descriptors carry names in the task's space.

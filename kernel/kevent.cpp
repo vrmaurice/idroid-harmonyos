@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "kevent.h"
+#include "census.h"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -1907,6 +1908,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     }
     futex_call(&g_kqs[kq].seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
     g_kqs[kq].waiters.fetch_sub(1, std::memory_order_relaxed);
+    if (swap_abort_requested()) return trap::Sys::fail(d::EINTR_);  // a freeze (trap.cpp rewinds it)
   }
 }
 
@@ -1980,4 +1982,41 @@ void dump_recent() {
   }
 }
 
+
+// The swap census: this process's kqueues and knotes, all in its own memory.
+void census(Census& c) {
+  long long kqs = 0, workloops = 0, knotes = 0, fd_notes = 0, timers = 0, ports = 0, procs = 0, users = 0,
+            signals = 0, sync_waits = 0, other = 0;
+  for (int i = 0; i < g_kq_end && i < kMaxKqs; ++i)
+    if (g_kqs[i].used) {
+      ++kqs;
+      if (g_kqs[i].wl_id) ++workloops;
+    }
+  for (int i = 0; i < g_knote_end && i < kMaxKnotes; ++i) {
+    const Knote& k = g_knotes[i];
+    if (!k.used) continue;
+    ++knotes;
+    if (k.wait_token) ++sync_waits;
+    switch (k.kev.filter) {
+      case EVFILT_READ: case EVFILT_WRITE: case EVFILT_VNODE: case EVFILT_SOCK: case EVFILT_EXCEPT: ++fd_notes; break;
+      case EVFILT_TIMER: ++timers; break;
+      case EVFILT_MACHPORT: ++ports; break;
+      case EVFILT_PROC: ++procs; break;
+      case EVFILT_USER: ++users; break;
+      case EVFILT_SIGNAL: ++signals; break;
+      default: ++other; break;
+    }
+  }
+  c.add("kqs", kqs);
+  c.add("workloops", workloops);
+  c.add("knotes", knotes);
+  c.add("kn_fd", fd_notes);
+  c.add("kn_timer", timers);
+  c.add("kn_port", ports);
+  c.add("kn_proc", procs);
+  c.add("kn_user", users);
+  c.add("kn_signal", signals);
+  c.add("kn_other", other);
+  c.add("wl_sync_waits", sync_waits);
+}
 }  // namespace idroid::kevent

@@ -19,12 +19,14 @@
 #include <vector>
 
 #include "commpage.h"
+#include "compat/host_caps.h"
 #include "darwin.h"
 #include "gpu.h"
 #include "log.h"
 #include "memobj.h"
 #include "macho.h"
 #include "path.h"
+#include "plain_forms.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -479,13 +481,17 @@ void patch_shared_cache_fast_svc() {
   memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
   if (images[1] > 20000) return;
 
+  const bool need_udf_svc = !compat::caps().has_seccomp_trap;
+  const bool need_strip_hint_pac = compat::caps().need_strip_hint_pauth();
+  const plain_forms::Lacks pac_lacks{true, false, false, true};
   std::vector<std::pair<uint64_t, uint32_t>> word_patches;
-  size_t total_svc = 0, total_tpidr = 0;
+  size_t total_svc = 0, total_udf_svc = 0, total_tpidr = 0, total_pac = 0;
 
   for (uint32_t idx = 0; idx < images[1]; ++idx) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
+    if (strcmp(name, "/usr/lib/system/libcorecrypto.dylib") == 0) continue;
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
                    strcmp(name, "/usr/lib/dyld") == 0 ||
                    strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
@@ -494,7 +500,7 @@ void patch_shared_cache_fast_svc() {
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libsystem_pthread.dylib") == 0;
-    if (!do_svc && !do_tpidr) continue;
+    if (!do_svc && !do_tpidr && !need_udf_svc && !need_strip_hint_pac) continue;
 
     uint32_t mh[8];
     memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
@@ -522,13 +528,27 @@ void patch_shared_cache_fast_svc() {
               if (do_tpidr && (insn & kMrsTpidrMask) == kMrsTpidrEl0) {
                 word_patches.emplace_back(saddr + i * 4, kMovFromXzr | (insn & 31u));
                 ++total_tpidr;
-              } else if (do_svc && insn == kSvcInsn && i + 1 < nw && is_safe_svc_next(w[i + 1])) {
-                // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
-                // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
-                uint32_t prev = i > 0 ? w[i - 1] : 0;
-                bool skip_fast = (prev == 0xD2801710u || prev == 0x52801710u ||  // movz x16/w16, #184
-                                  prev == 0xD2800010u || prev == 0x52800010u);   // movz x16/w16, #0
-                if (!skip_fast) svc_sites.push_back(saddr + i * 4);
+              } else if (insn == kSvcInsn) {
+                if (do_svc && i + 1 < nw && is_safe_svc_next(w[i + 1])) {
+                  // Keep sigreturn (184) and indirect syscall (0) on the signal path so Linux's
+                  // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
+                  uint32_t prev = i > 0 ? w[i - 1] : 0;
+                  bool skip_fast = (prev == 0xD2801710u || prev == 0x52801710u ||  // movz x16/w16, #184
+                                    prev == 0xD2800010u || prev == 0x52800010u);   // movz x16/w16, #0
+                  if (!skip_fast) {
+                    svc_sites.push_back(saddr + i * 4);
+                    continue;
+                  }
+                }
+                if (need_udf_svc) {
+                  word_patches.emplace_back(saddr + i * 4, compat::kSvcTrapUdf);
+                  ++total_udf_svc;
+                }
+              } else if (need_strip_hint_pac) {
+                if (const uint32_t p = plain_forms::plain_form(insn, pac_lacks)) {
+                  word_patches.emplace_back(saddr + i * 4, p);
+                  ++total_pac;
+                }
               }
             }
           }
@@ -540,7 +560,8 @@ void patch_shared_cache_fast_svc() {
     if (!svc_sites.empty()) {
       uint64_t tramp_len = vm::round_up(0x20 + svc_sites.size() * 24);
       uint64_t tramp = alloc_trampoline_near(svc_sites.front(), svc_sites.back() + 4, tramp_len);
-      if (tramp && emit_svc_trampoline(tramp, tramp_len, svc_sites)) {
+      bool emitted = tramp && emit_svc_trampoline(tramp, tramp_len, svc_sites);
+      if (emitted) {
         if (g_nro_ranges < kMaxRoRanges) {
           g_ro_ranges[g_nro_ranges++] = {tramp, tramp + tramp_len};
         } else {
@@ -551,14 +572,23 @@ void patch_shared_cache_fast_svc() {
           if (encode_b(svc_sites[i], tramp + 0x20 + i * 16, &b_insn)) {
             word_patches.emplace_back(svc_sites[i], b_insn);
             ++total_svc;
+          } else if (need_udf_svc) {
+            word_patches.emplace_back(svc_sites[i], compat::kSvcTrapUdf);
+            ++total_udf_svc;
           }
+        }
+      } else if (need_udf_svc) {
+        for (uint64_t site : svc_sites) {
+          word_patches.emplace_back(site, compat::kSvcTrapUdf);
+          ++total_udf_svc;
         }
       }
     }
   }
 
   patch_pages_words(word_patches);
-  ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
+  ILOG(kLoad, "fast-svc: patched %zu svc + %zu udf-svc + %zu tpidr_el0 + %zu pac sites in shared cache",
+       total_svc, total_udf_svc, total_tpidr, total_pac);
 }
 
 }  // namespace
@@ -715,11 +745,36 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
+void rewrite_pauth_image(uint64_t header, uint64_t len) {
+  if (!compat::caps().need_strip_hint_pauth()) return;
+  const plain_forms::Lacks l{true, false, false, true};
+  uint64_t hits = 0;
+  plain_forms::each_code_section(header, len, [&](uint64_t lo, uint64_t hi) {
+    auto* w = reinterpret_cast<uint32_t*>(lo);
+    const uint64_t n = (hi - lo) / 4;
+    bool changed = false;
+    for (uint64_t i = 0; i < n; ++i) {
+      if (const uint32_t p = plain_forms::plain_form(w[i], l)) {
+        w[i] = p;
+        changed = true;
+        ++hits;
+      }
+    }
+    if (changed) __builtin___clear_cache(reinterpret_cast<char*>(lo), reinterpret_cast<char*>(hi));
+  });
+  if (hits) {
+    ILOG(kLoad, "rewrote %llu pauth/hint-pac insns at %#llx", (unsigned long long)hits,
+         (unsigned long long)header);
+  }
+}
+
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
+  // On hosts without SECCOMP_RET_TRAP, also rewrite svc #0x80 -> kSvcTrapUdf (SIGILL).
+  const bool need_udf_svc = !compat::caps().has_seccomp_trap;
   auto* w = reinterpret_cast<uint32_t*>(addr);
-  uint64_t n = len / 4, hits = 0;
+  uint64_t n = len / 4, hits = 0, svc_hits = 0;
   for (uint64_t i = 0; i < n; ++i) {
     if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
       w[i] = 0xAA1203E0u | (w[i] & 31);
@@ -727,11 +782,15 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
     } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
       w[i] = kMovFromXzr | (w[i] & 31);
       ++hits;
+    } else if (need_udf_svc && w[i] == kSvcInsn) {
+      w[i] = compat::kSvcTrapUdf;
+      ++svc_hits;
     }
   }
-  if (hits) {
+  if (hits || svc_hits) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
-    ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
+    ILOG(kLoad, "rewrote %llu tpidr + %llu udf-svc at %#llx",
+         (unsigned long long)hits, (unsigned long long)svc_hits, (unsigned long long)addr);
   }
 }
 
@@ -879,13 +938,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
-            // write_code restores permissions a whole guest page at a time.
-            // A short segment can end on a 4 KiB host boundary inside one.
-            if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
-              isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
-              // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
+              // Rewrite standalone /usr/lib/dyld's safe svc #0x80 sites to the adjacent trampoline page
+              // BEFORE rewrite_tpidrro() converts any remaining svc #0x80 sites to kSvcTrapUdf.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
               uint64_t nw = filesize / 4;
               std::vector<uint64_t> sites;
@@ -908,6 +963,12 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                 dyld_tramp = 0;  // consumed
               }
             }
+            rewrite_tpidrro(vmaddr, filesize);
+            if (!fileoff) rewrite_pauth_image(vmaddr, filesize);
+            // write_code restores permissions a whole guest page at a time.
+            // A short segment can end on a 4 KiB host boundary inside one.
+            if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
+              isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
           }
           mprotect(r, mapped, prot);
           if (fileoff == 0) mh = vmaddr;

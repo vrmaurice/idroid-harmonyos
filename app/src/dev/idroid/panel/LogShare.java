@@ -29,7 +29,7 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
+    private static final String[] LOGS = {"ikernel.log", "ikernel.prev.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log", "host-probe.txt"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
@@ -47,10 +47,16 @@ final class LogShare {
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
         File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
         File home = Kernel.home(c);
+        String procDump = dumpLiveIkernelProcs();
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
-                    + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
-                    + "\n\n" + listing(home));
+                    + "- Process budget: " + Setup.phantom(c)
+                    + "\n- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
+                    + "\n- Last guest exit: " + ExitReport.lastSummary(c)
+                    + "\n- Current launchd status: " + (Kernel.exitStatus() != null ? Kernel.exitStatus() : "running/none")
+                    + "\n\n" + historicalExits(c)
+                    + "\n" + listing(home));
+            if (!procDump.isEmpty()) text(out, "proc_dump.txt", procDump);
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             logcat(out);
@@ -86,6 +92,135 @@ final class LogShare {
      * and when each file was last written. A log is not always this boot's: gpu-probe.log is
      * written by the first-run guide alone, so after an update it is still the older version's.
      */
+    /**
+     * Sends kDumpSignal (30 / SIGPWR) to every live libikernel.so process of this app so ikernel
+     * dumps every guest thread's PC/stack and blocked syscall into ikernel.log, then snapshots
+     * /proc/<pid> state, CPU ticks, VmRSS, and per-thread wchan into proc_dump.txt.
+     */
+    private static String dumpLiveIkernelProcs() {
+        java.util.ArrayList<Integer> pids = ikernelPids();
+        for (int pid : pids) {
+            try { android.system.Os.kill(pid, 30 /* kDumpSignal / SIGPWR */); }
+            catch (android.system.ErrnoException ignored) { }
+        }
+        if (!pids.isEmpty()) android.os.SystemClock.sleep(400);
+        return procSnapshot(pids);
+    }
+
+    /**
+     * Sends kDrillSignal (62) to every live libikernel.so process: each freezes all its guest
+     * threads, holds them two seconds and thaws them (process swapping, phase 1), and logs how
+     * it went. Returns how many processes it reached.
+     */
+    static int swapDrill() {
+        int n = 0;
+        for (int pid : ikernelPids()) {
+            try { android.system.Os.kill(pid, 62); n++; }
+            catch (android.system.ErrnoException ignored) { }
+        }
+        android.util.Log.i("idroid", "swap drill sent to " + n + " processes");
+        return n;
+    }
+
+    /** This app's processes running libikernel.so, in pid order. */
+    private static java.util.ArrayList<Integer> ikernelPids() {
+        java.util.ArrayList<Integer> pids = new java.util.ArrayList<>();
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return pids;
+        int uid = android.os.Process.myUid();
+        int self = android.os.Process.myPid();
+        for (File e : entries) {
+            int pid;
+            try { pid = Integer.parseInt(e.getName()); }
+            catch (NumberFormatException x) { continue; }
+            if (pid == self) continue;
+            try {
+                if (android.system.Os.stat(e.getPath()).st_uid != uid) continue;
+                String exe = android.system.Os.readlink("/proc/" + pid + "/exe");
+                if (exe.endsWith("/libikernel.so")) pids.add(pid);
+            } catch (android.system.ErrnoException ignored) { }
+        }
+        java.util.Collections.sort(pids);
+        return pids;
+    }
+
+    private static String procSnapshot(java.util.ArrayList<Integer> pids) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("live_ikernel_procs=").append(pids.size()).append('\n');
+        for (int pid : pids) {
+            sb.append("\n=== host_pid=").append(pid).append(" ===\n");
+            String stat = readSmallFile("/proc/" + pid + "/stat");
+            if (stat != null) sb.append("stat: ").append(stat.trim()).append('\n');
+            String status = readSmallFile("/proc/" + pid + "/status");
+            if (status != null) {
+                for (String line : status.split("\n")) {
+                    if (line.startsWith("State:") || line.startsWith("PPid:") || line.startsWith("Threads:")
+                            || line.startsWith("VmRSS:") || line.startsWith("VmSize:")
+                            || line.startsWith("SigBlk:") || line.startsWith("SigPnd:")) {
+                        sb.append(line).append('\n');
+                    }
+                }
+            }
+            File[] tasks = new File("/proc/" + pid + "/task").listFiles();
+            if (tasks != null) {
+                Arrays.sort(tasks);
+                for (File t : tasks) {
+                    String tid = t.getName();
+                    String wc = readSmallFile("/proc/" + pid + "/task/" + tid + "/wchan");
+                    String ts = readSmallFile("/proc/" + pid + "/task/" + tid + "/stat");
+                    sb.append("  tid=").append(tid)
+                            .append(" wchan=").append(wc == null ? "?" : wc.trim());
+                    if (ts != null) {
+                        int rp = ts.lastIndexOf(')');
+                        if (rp > 0 && rp + 2 < ts.length()) {
+                            String[] f = ts.substring(rp + 2).trim().split("\\s+");
+                            if (f.length > 12) {
+                                sb.append(" state=").append(f[0])
+                                        .append(" utime=").append(f[11])
+                                        .append(" stime=").append(f[12]);
+                            }
+                        }
+                    }
+                    sb.append('\n');
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String readSmallFile(String path) {
+        try {
+            byte[] b = java.nio.file.Files.readAllBytes(new File(path).toPath());
+            return new String(b, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String historicalExits(Context c) {
+        if (android.os.Build.VERSION.SDK_INT < 30) return "";
+        StringBuilder sb = new StringBuilder("historical_app_exits:\n");
+        try {
+            android.app.ActivityManager am = c.getSystemService(android.app.ActivityManager.class);
+            if (am == null) return "";
+            java.util.List<android.app.ApplicationExitInfo> list =
+                    am.getHistoricalProcessExitReasons(c.getPackageName(), 0, 6);
+            for (android.app.ApplicationExitInfo info : list) {
+                sb.append("  ").append(new Date(info.getTimestamp()))
+                        .append(" pid=").append(info.getPid())
+                        .append(" reason=").append(info.getReason())
+                        .append(" status=").append(info.getStatus())
+                        .append(" pss=").append(info.getPss()).append("KB")
+                        .append(" rss=").append(info.getRss()).append("KB")
+                        .append(" desc=").append(info.getDescription())
+                        .append('\n');
+            }
+        } catch (Throwable t) {
+            sb.append("  error: ").append(t).append('\n');
+        }
+        return sb.toString();
+    }
+
     private static String listing(File home) {
         StringBuilder s = new StringBuilder("files/:\n");
         File[] files = home.listFiles();

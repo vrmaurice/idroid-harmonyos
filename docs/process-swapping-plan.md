@@ -1,0 +1,259 @@
+# Process swapping: a plan
+
+*Draft, 2026-12-16. Phases 0 and 1 are done (results below); phases 2–5 are not started.*
+
+## Why
+
+On hosts that cap the processes an app may start, iOS gets 29 host processes. A HarmonyOS
+VDE-AL10 enforces this: launchd was SIGKILLed at 31 live processes. Declared app processes
+don't escape the cap either; one was SIGKILLed within 10–20 s, whether or not it exec'd. iOS
+wants 60 or more.
+
+Today the process budget (`kernel/proc.cpp`) decides who waits. Demand admission and XNU-style
+dirty tracking got that phone to the Home Screen. It still evicts about 200 times in 5
+minutes, and launchd spends about 70 s of CPU retrying spawns.
+
+**Swapping** decouples iOS processes from host processes. An idle daemon is frozen and its
+state saved, then its host process ends. Its guest pid, Mach task, ports and queued messages
+stay in the arena. When something needs it again (a message, a timer, a signal, data on one
+of its fds), ikernel recreates it in a new host process. iOS sees all its processes; the host
+never sees more than the cap.
+
+## What the code allows
+
+Four facts from reading ikernel decide the design.
+
+1. **Mach state already survives.** Ports, names, messages and tasks live in the arena
+   (`ipc.cpp:159-201`), keyed by task slot. A new host process can adopt an existing slot
+   with `become_task`, as a spawned child does today (`proc.cpp:1798-1815`).
+2. **A new host process must be a fork-child of the same parent.** The arena's memfd is
+   closed after mapping (`shm.cpp:164-174`), so only forks reach it. Exit tracking also uses
+   `waitpid`/`waitid` on the child's host pid from its host parent (`proc.cpp:1256-1294`,
+   `2335-2379`). Almost every daemon is a host child of launchd's process: launchd spawns
+   xpcproxy, which execs in place. So **launchd's host process restores**, from a swapper
+   thread.
+3. **A lot of kernel state is process-local**, not in the arena:
+   - kqueues and knotes, workloops (`kevent.cpp:119-135`);
+   - workqueue state (`threads.cpp:89-117`);
+   - psynch and ulock tables (`bsd.cpp:809, 886, 1108`);
+   - mk_timers (`ipc.cpp:904-907`);
+   - guest sigactions and pending signals (`signals.cpp:294-298`);
+   - IOKit connections (`iokit.cpp:1202-1215`);
+   - socket metadata (`bsd_net.cpp`);
+   - memory-entry mappings (`memobj.cpp:86-106`);
+   - the thread table `g_live` (`signals.cpp:148-173`).
+
+   A process must serialize this itself before it ends, and its replacement must rebuild it.
+4. **Threads of an idle daemon are parked in a few calls.** The dumps from the phone show
+   almost only these:
+   - `mach_msg` receive (x16 -31/-47, options 0x507000806);
+   - `workq_kernreturn` park (368);
+   - `ulock_wait` (515);
+   - occasionally `kevent_id` (375).
+
+   A receive-only `mach_msg` and a plain `ulock_wait` can be re-issued with the same
+   registers. A parked workqueue thread can simply be recreated idle, since
+   `workq_kernreturn` never returns to its caller's registers (`threads.cpp:489-499`).
+   kevent waits loop internally and can be re-issued with their change list emptied, because
+   the changes were already applied.
+
+   Today `mach_msg` receive ignores EINTR and loops (`ipc.cpp:1459`), so stopping a thread in
+   it needs a new exit path. There is no `thread_abort` (`mig.cpp`).
+
+## Design
+
+### Which processes can swap
+
+A process may swap only when all of these hold:
+- every thread is parked in a supported call (above), or a guest thread is stopped in a known
+  state;
+- it holds no IOKit connection, GPU context, HID service or host link (backboardd, audiomxd
+  and the first process never swap);
+- it owns no fileport, holds no POSIX lock, and has no `setitimer` armed;
+- it is not core (launchd, logd, SpringBoard, backboardd…) and not stopped in a debugger.
+
+Anything else is evicted as today (SIGKILL, then launchd restarts it), so the current
+behaviour is the fallback for everything swapping doesn't cover. Phase 0 measures how many
+daemons qualify.
+
+### Swap-out (done by the process itself, like an exec)
+
+1. **Stop.** The budget sets `Proc.swap_requested` and signals the process.
+   - Every thread reaches a safe point. Parked waits get a new "swap" exit path that records
+     a restart: pc back at the trap, the registers as they were on entry, and any send part
+     or change list stripped.
+   - Threads in guest code stop as `thread_suspend` already does (`signals.cpp:538-560`).
+   - A thread that can't reach a safe point within about 200 ms aborts the swap. The process
+     resumes and the budget falls back to eviction.
+2. **Save memory.** The process walks `/proc/self/maps`; ikernel keeps no complete region
+   table (`memobj.cpp:1026-1096`). For each region:
+   - **Read-only shared cache** (patched pages included): skipped. The restored process
+     inherits it from launchd's process through fork, as posix_spawn does (`loader.cpp:720`).
+   - **Private memory** (heaps, stacks, dirty executable/dylib pages, the cache's writable
+     segments, `ikernel-twice` memfds): copied into one new memfd per region. Memory isn't
+     the constraint here; process slots are.
+   - **Shared files** (`mem-<id>`, `ios-<id>`, POSIX shm): only path, offset and protection
+     are recorded.
+   - **Commpage and ThreadHost blocks**: recreated, not saved.
+3. **Save kernel state.** The process-local tables listed above go into a *swap record*:
+   - each thread's restart context: GPRs, FP state from the sigframe or `fast_q`, `tsd`,
+     thread port name, signal mask;
+   - workqueue registration and counts;
+   - knotes and kqueues with their fds;
+   - psynch, ulock and mk_timer state;
+   - sigactions and pending signals;
+   - cwd and memory-entry mappings.
+
+   The record itself is a memfd.
+4. **Hand over fds.** The process sends every fd it holds, plus the memory and record memfds,
+   to launchd's process over SCM_RIGHTS on a socketpair (the fileport code already does
+   this, `fileport.cpp:101-147`). Each fd keeps its number in the record.
+5. **End.** The process marks `Proc.swapped` and `_exit`s **without** `on_exit` or
+   `task_destroy`: no dead names, no `NOTE_EXIT`, receive rights stay. In launchd's process,
+   `poll_children_status`/`wait4` reap a swapped child's host process silently and set
+   `host_pid = 0`.
+
+### Swap-in (done by launchd's process)
+
+1. **Triggers:**
+   - `enqueue` to a port whose `recv_task` is swapped sets a flag and wakes the swapper futex
+     (`ipc.cpp:730`);
+   - a signal sent to its pid;
+   - the earliest saved timer deadline;
+   - readiness on one of its held fds (launchd's process epolls them);
+   - `task_for_pid` or memory access on its task.
+2. **Fork.** The swapper thread forks, like posix_spawn. The child:
+   - closes launchd's fds and `dup2`s the held fds back to their numbers (it inherits them
+     all through the fork);
+   - adopts the task slot, `g_self` and `host_pid`;
+   - runs the `reset_after_fork` hooks, then resets the address space as exec does
+     (`reset_keeping`);
+   - maps each saved region `MAP_PRIVATE` from its memfd at its address (copy-on-write, no
+     copy) and remaps the shared files.
+3. **Rebuild.** It refills the process-local tables from the record, re-arms port hooks and
+   timers, and recreates the watcher, epoll, timer and proc threads. It updates the
+   host-pid-keyed arena records:
+   - `Proc.host_pid`
+   - `ExecImage` (`proc.cpp:182-201`)
+   - `memobj Entry.owner`
+   - fileports (none, by the eligibility rule)
+4. **Resume.** It recreates each thread with its saved context. Restartable calls are re-issued
+   from pc; parked workqueue threads go back to idle. Thread port names stay the same; host
+   thread ids change (`thread_selfid` returns `gettid`, `bsd.cpp:1869`).
+5. **Failure.** If anything fails, the child ends as a crash and `task_destroy` runs. That is
+   exactly today's eviction, and launchd restarts the daemon.
+
+### The budget with swapping
+
+`shed_for_proc_budget` gains a cheapest tier: swap out a swappable, clean, idle process
+instead of killing it. Demand admission stays as it is; a waited-for spawn or swap-in makes
+room by swapping others out first. Swap-ins count against the same cap.
+
+## Phases
+
+Each phase ends in something testable on the emulator, with a low cap forced
+(`--max-procs 20`) to reproduce the phone's pressure off-device, before testing on the phone
+through the dev link.
+
+| Phase | What | Done when | Estimate |
+| --- | --- | --- | --- |
+| 0. Measure | Add private-dirty memory (smaps_rollup), per-thread call kinds and a census of process-local objects (kqueues, IOKit connections, sockets, fileports, locks) to the stack dump. | We know which daemons qualify, and their memory cost. Go/no-go. | 1–2 days |
+| 1. Freeze/thaw in place | Safe-point stop of every thread with restart records, then resume in the same process. New "swap" exit paths in `mach_msg` receive, ulock, kevent, workq park. | Every idle daemon survives repeated freeze/thaw; guest tests pass. | 3–5 days |
+| 2. Serialize kernel state | Write the swap record, tear the process-local tables down, rebuild from the record, still in place. | Same as 1, through the record. | 1 week |
+| 3. Real swap | Memory into memfds, fd handover, silent end, fork-from-launchd restore, arena host-pid updates. | A daemon swapped out and in on demand keeps answering its clients. | 1–2 weeks |
+| 4. Triggers and budget | All wake triggers; swap-out as the budget's first choice; eviction as fallback. | Phone boots with far fewer evictions; apps open. | 3–5 days |
+| 5. Hardening | ABI and guest tests for restartable calls; soak on emulator and phone; docs. | Stable over hours. | 1 week |
+
+**Total: about 4–6 weeks.** Phase 0 can stop the project early and cheaply.
+
+## Phase 0 results (2026-12-16, VDE-AL10, Home Screen up, 26 live processes)
+
+ikernel now logs a `swap census` line per process in the stack dump (`kernel/swap_census.cpp`
+plus a `census()` in ipc, kevent, iokit, gpu, memobj, fileport and signals).
+`scripts/swap-census.py` joins it with each thread's wait and gives a verdict.
+
+- **Threads:** every thread of all 26 processes was parked in a call that can be restarted or
+  recreated. The only exception was one `kevent_id` in audiomxd, which serves a host link and
+  never swaps anyway. Nothing was running guest code.
+- **Memory to keep:** 0.2–3.7 MB of private dirty memory per daemon, and 9.9 MB for
+  bluetoothd. That is about 20 MB for all 11 non-core daemons. RAM is not a concern.
+- **Blockers:** none among the 11 non-core daemons.
+  - No GPU contexts, HID connections, fileports, POSIX locks or interval timers.
+  - IOKit connections were all plain user clients with no state beyond node and type:
+    AppleKeyStore, IOPMrootDomain, IONetworkStack, AppleSMCKeysEndpoint,
+    AppleMobileFileIntegrity. They can be saved.
+- **Core processes:** the same checks pass for 14 of them (launchd being the swapper).
+- **What the swap record must carry**, per daemon:
+  - 30–55 kqueues (almost all workloops) and 10–35 knotes, of which up to 19 are Mach-port
+    hooks;
+  - 4–8 fds, typically 1 socket, 1 epoll and 3 `/dev` nodes;
+  - 2–8 memory-entry mappings;
+  - 1–2 armed mk_timers.
+
+  The kevent/workloop state is the bulk of phase 2.
+- **Demand:** 233 evictions in the first ~6 minutes, and 34 distinct daemons started through
+  xpcproxy. The cap holds 26 at a time.
+
+**Verdict: go.** Coverage was the main risk, and it is not a problem. Still unmeasured: how
+often a swapped daemon would be woken (swap-in rate), which decides whether swapping
+thrashes. Phase 1 should log message arrivals per idle daemon to estimate it.
+
+## Phase 1 results (2026-12-16, VDE-AL10)
+
+Freeze and thaw in place work. `freeze_threads` and `thaw_threads` are in `kernel/signals.cpp`,
+and the rewinds are in `kernel/trap.cpp`.
+- **How it stops threads.** A freeze holds a `thread_suspend` count on every guest thread.
+  Threads in guest code stop at `kSuspendSignal`. Threads blocked in a call get `kSwapSignal`
+  (61, no `SA_RESTART`); their wait returns interrupted and the call is rewound to its trap
+  instruction:
+  - a `mach_msg` loses its send part;
+  - a `semaphore_wait_signal` becomes a `semaphore_wait`;
+  - a `kevent*` loses its change list;
+  - receives, `ulock_wait`, `sigsuspend` (`dispatch_main`'s main thread), reads, polls and
+    `wait4` are re-issued as they were.
+
+  Idle workqueue threads and a parked main thread count as dormant.
+- **Drills.** Each process has a drill thread. `kill -62` freezes all its threads, holds them
+  2 s and thaws them: `scripts/devlink.py drill --count N`.
+- **Result: 603 freezes across ~30 processes and 16 drills, with 588 succeeding.**
+  - Freezing took 2–4 ms, including SpringBoard (88 threads, 20 calls rewound), backboardd and
+    launchd. Thawing took 11–1780 µs.
+  - There were no crashes. SpringBoard kept animating and took a tap afterwards. Its launch of
+    Settings was then deferred by the 29-process cap, which is the problem this work is meant
+    to solve.
+- **The 15 failures** were all a thread in a workloop's synchronous wait (`kevent_id`
+  `NOTE_WL_SYNC_WAIT`): chronod 9, bluetoothd 2, profiled 2, audiomxd 1, wifid 1. That wait
+  applies its changes and waits inside one step. Rewinding it needs the knote state handled,
+  so it moves to phase 2. Until then such a freeze fails after 500 ms and thaws cleanly.
+- **Swap-in rate.** `Task` now counts arrivals and quiet spells (≥2/10/30 s), and the census
+  reports them. Over ~11 minutes from boot:
+  - busy daemons (launchd, logd, notifyd, SpringBoard, backboardd, runningboardd) never went
+    10 s without a message, so they would never swap;
+  - idle daemons went quiet for ≥30 s about 0–50 times an hour each.
+
+  Swapping after 30 s idle would mean a swap-in every few seconds system-wide. Today it is ~40
+  full daemon restarts a minute.
+
+## Risks
+
+- **Coverage.** If many idle daemons sit in calls that can't restart (`kevent_id`
+  `NOTE_WL_SYNC_WAIT`, psynch condition waits, send-then-receive) or hold IOKit or socket
+  state, few will qualify. Phase 0 answers this before anything is built.
+- **Hidden process-local state.** A table missed in the record shows up as a daemon that
+  misbehaves after swap-in. Mitigation: a census of every `thread_local` and static in
+  `kernel/` during phase 2, plus guest tests that swap in a loop.
+- **Guest-visible changes.** Host thread ids change across a swap. Anything caching
+  `thread_selfid` or `/proc` details could notice.
+- **Timing.** Swap-in costs a fork, mapping and thread creation, probably tens of milliseconds.
+  It needs measuring, and it may need prefetching for hot daemons.
+- **RAM.** Saved memory stays in memfds held by launchd's process, so swapping frees slots,
+  not memory. Writing cold records to disk is a later option.
+- **launchd's process grows in role.** It becomes the swapper and fd holder. A bug there takes
+  down the system. The fallback (a failed restore becomes an ordinary crash) limits the
+  damage.
+
+## Not in scope
+
+GPU-host hosts (no swapping of GPU clients), macOS guests, and running more than one guest in
+a host process. The last is ruled out because every iOS process needs its own copy of the
+shared cache's writable data at the same addresses.

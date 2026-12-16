@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#include "census.h"
 #include "ipc.h"
 
 #include <cstdlib>
@@ -71,6 +72,7 @@ struct Msg {
   uint32_t sender_ruid, sender_rgid;  // real, at send time
   int32_t sender_auid;                // audit user id at send time
   int32_t sender_asid;                // audit session id at send time
+  int64_t sent_ns;                    // CLOCK_MONOTONIC when it was queued (the budget's demand)
 };
 
 struct NotifyRef {
@@ -176,6 +178,11 @@ struct Task {
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   bool ever_used;               // slot has been allocated at least once
+  // Messages that arrived at its receive rights, and the quiet spells between them that
+  // lasted 2, 10 and 30 s or more: how often a daemon swapped out after that long idle
+  // would have been swapped in again (the swap census reports them).
+  int64_t first_in_ns, last_in_ns;
+  uint32_t msgs_in, gaps_2s, gaps_10s, gaps_30s;
 };
 
 // Registry entries that have one port each (an iPhone's registry has a few thousand).
@@ -227,6 +234,7 @@ struct WakeBatch {
   }
 };
 thread_local WakeBatch* g_wakes = nullptr;
+thread_local LastSend g_last_send = {0, -1, 0, 0};
 
 // Releasing either handle can take other locks or block on a host call.
 // Defer it until after dropping the IPC lock.
@@ -731,6 +739,27 @@ void enqueue(uint32_t id, Msg* m) {
   if (!p.alive) {
     destroy_msg(m);
     return;
+  }
+  if (!m->sent_ns) {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    m->sent_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  }
+  if (p.recv_task >= 0 && p.recv_task < static_cast<int32_t>(kMaxTasks)) {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+    Task& tk = g->tasks[p.recv_task];
+    if (!tk.first_in_ns) {
+      tk.first_in_ns = now;
+    } else {
+      const int64_t quiet = now - tk.last_in_ns;
+      if (quiet >= 2000000000LL) ++tk.gaps_2s;
+      if (quiet >= 10000000000LL) ++tk.gaps_10s;
+      if (quiet >= 30000000000LL) ++tk.gaps_30s;
+    }
+    tk.last_in_ns = now;
+    ++tk.msgs_in;
   }
   ILOG(kTrap, "  enqueue id %u -> port %u (recv task %d, hook task %d, in %u sets, queued %u)", m->id, id,
        p.recv_task, p.hook_task, p.nsets, p.count);
@@ -1451,6 +1480,10 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     }
     shm::wait(&waitp_ptr->seq, seq, left);
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+    if (swap_abort_requested()) {  // a freeze (trap.cpp rewinds the call)
+      if (out_more) *out_more = false;
+      return MACH_RCV_INTERRUPTED;
+    }
   }
 }
 
@@ -2755,6 +2788,13 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
             enqueue(dest_id, m);
+            const Port& dp = g->ports[dest_id];
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            g_last_send.at_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+            g_last_send.recv_pid = dp.recv_task >= 0 && g->tasks[dp.recv_task].used ? g->tasks[dp.recv_task].pid : -1;
+            g_last_send.msg_id = a.id;
+            g_last_send.backlog = dp.count;
           }
         }
       }
@@ -2786,6 +2826,63 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
   }
   return MACH_MSG_SUCCESS;
+}
+
+const LastSend& last_send() { return g_last_send; }
+
+namespace {
+bool sent_by(const Msg* m, const int32_t* senders, int nsenders) {
+  for (int i = 0; i < nsenders; ++i)
+    if (m->sender_pid == senders[i]) return true;
+  return false;
+}
+}  // namespace
+
+int queued_at(const uint32_t* names, int n, int64_t* oldest_ns, const int32_t* senders, int nsenders,
+              int* from_senders) {
+  IpcHold h;
+  int total = 0;
+  if (from_senders) *from_senders = 0;
+  int64_t oldest = 0;
+  for (int i = 0; i < n; ++i) {
+    Entry* e = entry(names[i]);
+    if (!e || !e->recv) continue;
+    const Port& p = g->ports[e->port];
+    if (!p.used || !p.alive || p.recv_task != g_task || !p.count) continue;
+    total += static_cast<int>(p.count);
+    if (p.head && p.head->sent_ns && (!oldest || p.head->sent_ns < oldest)) oldest = p.head->sent_ns;
+    if (from_senders)
+      for (const Msg* m = p.head; m; m = m->next)
+        if (sent_by(m, senders, nsenders)) ++*from_senders;
+  }
+  if (oldest_ns) *oldest_ns = oldest;
+  return total;
+}
+
+int waiting_for(int32_t pid, int64_t since_ns, int64_t* oldest_ns, const int32_t* senders, int nsenders,
+                int* from_senders) {
+  if (oldest_ns) *oldest_ns = 0;
+  if (from_senders) *from_senders = 0;
+  IpcHold h;
+  int t = -1;
+  for (int k = 0; k < kMaxTasks; ++k)
+    if (g->tasks[k].used && g->tasks[k].pid == pid) {
+      t = k;
+      break;
+    }
+  if (t < 0) return 0;
+  int n = 0;
+  for (uint32_t id = 1; id < g->port_hi && id < kMaxPorts; ++id) {
+    const Port& p = g->ports[id];
+    if (!p.used || !p.alive || p.recv_task != t || !p.count) continue;
+    if (oldest_ns && p.head && p.head->sent_ns && (!*oldest_ns || p.head->sent_ns < *oldest_ns))
+      *oldest_ns = p.head->sent_ns;
+    for (const Msg* m = p.head; m; m = m->next) {
+      if (m->sent_ns >= since_ns) ++n;
+      if (from_senders && sent_by(m, senders, nsenders)) ++*from_senders;
+    }
+  }
+  return n;
 }
 
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
@@ -2884,4 +2981,72 @@ int mk_timer_cancel(uint32_t name, uint64_t* result_time) {
   return 0;
 }
 
+
+// The swap census: this task's rights, by what a swap would have to keep or rule out.
+void census(Census& c) {
+  if (g_task < 0) return;
+  const Task& tk = g->tasks[g_task];
+  const Entry* ns = names(g_task);
+  long long recv = 0, send = 0, sonce = 0, dead = 0, psets = 0, queued = 0, timers = 0, destroyed_notify = 0, hooked = 0;
+  long long io_connect = 0, io_iterator = 0, io_interest = 0, surfaces = 0, mem_entries = 0, fileports = 0,
+            semaphores = 0, eventlinks = 0, work_intervals = 0;
+  for (uint32_t i = 1; i < tk.name_hi && i < kMaxNames; ++i) {
+    const Entry& e = ns[i];
+    if (!e.used) continue;
+    if (e.dead_urefs) ++dead;
+    if (e.pset) { ++psets; continue; }
+    if (!e.port || e.port >= kMaxPorts) continue;
+    const Port& p = g->ports[e.port];
+    if (!p.alive) continue;
+    if (e.recv) {
+      ++recv;
+      queued += p.count;
+      if (p.kind == Kind::kTimer && p.armed) ++timers;
+      if (p.pd_notify) ++destroyed_notify;
+      if (p.hook_task == g_task) ++hooked;
+    }
+    if (e.send_urefs) ++send;
+    if (e.sonce) ++sonce;
+    switch (p.kobj) {
+      case mig::Kobj::kIoConnect: ++io_connect; break;
+      case mig::Kobj::kIoIterator: ++io_iterator; break;
+      case mig::Kobj::kIoInterest: ++io_interest; break;
+      case mig::Kobj::kIoSurface: ++surfaces; break;
+      case mig::Kobj::kMemEntry: ++mem_entries; break;
+      case mig::Kobj::kFileport: ++fileports; break;
+      case mig::Kobj::kSemaphore: ++semaphores; break;
+      case mig::Kobj::kEventlink: ++eventlinks; break;
+      case mig::Kobj::kWorkInterval: ++work_intervals; break;
+      default: break;
+    }
+  }
+  c.add("names", tk.name_hi);
+  c.add("recv", recv);
+  c.add("send", send);
+  c.add("sonce", sonce);
+  c.add("dead", dead);
+  c.add("psets", psets);
+  c.add("queued", queued);
+  c.add("mk_timers_armed", timers);
+  c.add("pd_notify", destroyed_notify);
+  c.add("kevent_hooked", hooked);
+  c.add("owned_kobjs", tk.owned);
+  c.add("io_connect", io_connect);
+  c.add("io_iterator", io_iterator);
+  c.add("io_interest", io_interest);
+  c.add("iosurface_rights", surfaces);
+  c.add("mem_entry_rights", mem_entries);
+  c.add("fileport_rights", fileports);
+  c.add("semaphores", semaphores);
+  c.add("eventlinks", eventlinks);
+  c.add("work_intervals", work_intervals);
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  c.add("msgs_in", tk.msgs_in);
+  c.add("msg_window_s", tk.first_in_ns ? (now - tk.first_in_ns) / 1000000000LL : 0);
+  c.add("quiet_2s", tk.gaps_2s);
+  c.add("quiet_10s", tk.gaps_10s);
+  c.add("quiet_30s", tk.gaps_30s);
+}
 }  // namespace idroid::ipc

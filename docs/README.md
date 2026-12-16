@@ -14,6 +14,15 @@ Developer and technical documentation for iDroid.
 - [GPU engineering notes](gpu/README.md) — deep-dive investigations and Vulkan driver
   workarounds (for GPU architecture, build, tests, and benchmarks, see
   [gpu/README.md](../gpu/README.md)).
+- [HarmonyOS NEXT / DroiTong port architecture](harmonyos-droitong.md) — empirical Huawei
+  Pura X / DroiTong probe findings, compatibility matrix, and file-by-file technical
+  justification of every modification.
+- [HarmonyOS NEXT / DroiTong progress log](harmonyos-progress-log.md) — chronological
+  device test log (`logs1`–`logs13`), milestones achieved, and current Apple-logo
+  investigation.
+- [Fast offline build guide](harmonyos-build-guide.md) — how to build `ikernel`,
+  `libfwprep.so`, and `idroid.apk` in ~10 s offline using the cached Go 1.26 toolchain in
+  `build/gocache` and prebuilt `build/gpu` + `build/guest-*` artifacts.
 
 ## Top-level project files
 

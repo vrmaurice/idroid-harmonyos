@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "memobj.h"
+#include "census.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -2092,4 +2093,7 @@ bool on_remote_fault(uint64_t fault_addr) {
   return retry_completed_mapping(fault_addr, PROT_READ);
 }
 
+
+// The swap census: memory-entry mappings and CoW guards this process keeps.
+void census(Census& c) { c.add("local_maps", g_local_used); }
 }  // namespace idroid::memobj

@@ -110,6 +110,27 @@ final class Setup {
         }
     }
 
+    static CpuCheck checkCpu(Context c) {
+        CpuCheck base = checkCpu();
+        if (base.missingRequired != null || !Boolean.TRUE.equals(base.pauth)) return base;
+        // Verify whether `paca` in /proc/cpuinfo reflects real hardware Address PAuth.
+        // Only invoke the native probe when PR_PAC_SET_ENABLED_KEYS fails, so standard
+        // Android 5.13+/5.10-GKI hosts take the zero-overhead fast path.
+        try {
+            Os.prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0, 0, 0, 0);
+            return base;
+        } catch (ErrnoException e) {
+            dev.idroid.panel.compat.HostCapabilities caps =
+                    dev.idroid.panel.compat.HostCapabilities.get(c);
+            if (caps.valid && (!caps.hwPauth || caps.fpacTrap)) {
+                String emu = base.emulated == null ? "paca"
+                        : (base.emulated.contains("paca") ? base.emulated : base.emulated + ", paca");
+                return new CpuCheck(base.missingRequired, emu, false);
+            }
+            return base;
+        }
+    }
+
     static CpuCheck checkCpu() {
         boolean arm64 = false;
         for (String abi : Build.SUPPORTED_64_BIT_ABIS) arm64 |= abi.equals("arm64-v8a");
@@ -147,6 +168,22 @@ final class Setup {
      */
     static String kernelMinVersion(Boolean pauth) {
         return Boolean.FALSE.equals(pauth) ? "4.19" : "5.13";
+    }
+
+    static boolean kernelOk(Context c, Boolean pauth) {
+        if (!kernelOk(pauth)) {
+            dev.idroid.panel.compat.HostCapabilities caps =
+                    dev.idroid.panel.compat.HostCapabilities.get(c);
+            return caps.nativeKernelReady() && kernelVersionOk(kernelRelease(), 4, 19);
+        }
+        // When the native probe has already run (e.g. corrected false `paca` on a container
+        // host), also enforce its hard VM/SHM/trap capability verdict.
+        if (Boolean.FALSE.equals(pauth)) {
+            dev.idroid.panel.compat.HostCapabilities caps =
+                    dev.idroid.panel.compat.HostCapabilities.get(c);
+            if (caps.valid && !caps.nativeKernelReady()) return false;
+        }
+        return true;
     }
 
     static boolean kernelOk(Boolean pauth) {
@@ -217,6 +254,8 @@ final class Setup {
         OFF,
         /** The user lifted the limit with ADB (device_config, which an app cannot read). */
         ADB,
+        /** Sealed Android 12+ container (e.g., DroiTong): 32-process cap active, lean process-budget mode used. */
+        CONSTRAINED,
         ON
     }
 
@@ -239,7 +278,9 @@ final class Setup {
         }
         if (v == null || v.isEmpty()) v = property("persist.sys.fflag.override." + flag);
         if (!flagOn(v)) return Phantom.OFF;
-        return prefs(c).getBoolean(PHANTOM_ADB, false) ? Phantom.ADB : Phantom.ON;
+        if (prefs(c).getBoolean(PHANTOM_ADB, false)) return Phantom.ADB;
+        if (dev.idroid.panel.compat.HostCapabilities.usesConstrainedProcessBudget(c)) return Phantom.CONSTRAINED;
+        return Phantom.ON;
     }
 
     /**
