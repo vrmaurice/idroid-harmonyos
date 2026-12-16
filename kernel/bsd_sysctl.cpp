@@ -12,6 +12,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "swap_record.h"
 #include "compat/host_caps.h"
 #include "darwin.h"
 #include "identity.h"
@@ -359,6 +360,8 @@ Sys location_value(const uint64_t* a) {
 }
 Dyn g_dyn[64];
 int g_ndyn;
+swaprec::Static s_ndyn{"sysctl_ndyn", &g_ndyn, sizeof g_ndyn};
+swaprec::Static s_dyn{"sysctl_dyn", g_dyn, sizeof g_dyn, [] { return sizeof(Dyn) * static_cast<size_t>(g_ndyn); }};
 
 Dyn* dyn_find(const char* n, size_t len) {
   for (int i = 0; i < g_ndyn; ++i)

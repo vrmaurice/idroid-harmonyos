@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "census.h"
+#include "bsd_aio.h"
+#include "hostlink.h"
+#include "torch.h"
+#include "swap_record.h"
 
 #include <fcntl.h>
 #include <sys/syscall.h>
@@ -166,4 +170,38 @@ void swap_census() {
        static_cast<int>(c.n), c.buf);
 }
 
+
+swaprec::RoundTrip swap_eligibility_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"eligible", false, 0, ""};
+  Census c;
+  gpu::census(c);
+  fileport::census(c);
+  host_state(c);
+  auto value = [&](const char* key) {
+    char k[48];
+    snprintf(k, sizeof k, " %s=", key);
+    const char* at = strstr(c.buf, k);
+    return at ? atoll(at + strlen(k)) : 0;
+  };
+  struct Hold {
+    const char* what;
+    long long n;
+  } holds[] = {
+      {"a GPU context", value("gpu_context")}, {"fileports", value("fileports_held")},
+      {"POSIX locks", value("posix_locks")},   {"an itimer", value("itimer")},
+      {"asynchronous I/O", bsd_aio::swap_holds()}, {"the torch", torch::swap_holds()},
+      {"the audio link", hostlink::swap_holds()},
+  };
+  const size_t at = w.size();
+  w.begin(swaprec::tag("ELIG"));
+  int n = 0;
+  for (const Hold& h : holds) {
+    w.put(h.n);
+    if (h.n && !n++) snprintf(t.why, sizeof t.why, "holds %s", h.what);
+  }
+  w.end();
+  t.bytes = w.size() - at;
+  t.ok = n == 0;
+  return t;
+}
 }  // namespace idroid

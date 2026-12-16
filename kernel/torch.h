@@ -105,4 +105,7 @@ bool is_writable_fd(int fd);
 void before_fork();
 void after_fork(bool child);
 
+// What this process holds that only its own host process can (the swap record refuses).
+int swap_holds();
+
 }  // namespace idroid::torch

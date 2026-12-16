@@ -11,6 +11,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "swap_record.h"
 #include "mig.h"
 #include "iokit.h"
 #include "ipc.h"
@@ -35,6 +36,10 @@ constexpr uint64_t KERN_NOT_SUPPORTED = 46;
 }  // namespace
 }  // namespace idroid::trap
 namespace idroid::mach {
+std::atomic<uint64_t> g_next_activity_id{1};  // mach_generate_activity_id; in the swap record
+namespace {
+swaprec::Static s_activity_id{"activity_id", &g_next_activity_id, sizeof g_next_activity_id};
+}  // namespace
 // Thread ports and reply ports are allocated by the IPC layer.
 uint32_t new_port_name() { return ipc::port_allocate(1); }
 }  // namespace idroid::mach
@@ -292,8 +297,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return name ? KERN_SUCCESS : KERN_FAILURE;
     }
     case M_mach_generate_activity_id: {
-      static std::atomic<uint64_t> next{1};
-      put<uint64_t>(a[2], next.fetch_add(a[1] ? a[1] : 1));
+      put<uint64_t>(a[2], mach::g_next_activity_id.fetch_add(a[1] ? a[1] : 1));
       return KERN_SUCCESS;
     }
     case M_host_create_mach_voucher_trap: {

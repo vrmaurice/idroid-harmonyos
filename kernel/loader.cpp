@@ -604,6 +604,9 @@ constexpr uint64_t kMainStackTop = 0x170000000ull;
 constexpr uint64_t kMainStackGuard = kMainStackTop - kMainStackSize - vm::kPage;
 KnownFile g_known[16];
 int g_nknown;
+swaprec::Static s_known{"known_files", g_known, sizeof g_known, [] { return sizeof(KnownFile) * static_cast<size_t>(g_nknown); }};
+swaprec::Static s_nknown{"known_count", &g_nknown, sizeof g_nknown};
+swaprec::Static s_cache_overflow{"cache_overflow", &g_cache_overflow, sizeof g_cache_overflow};
 }  // namespace
 
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path) {

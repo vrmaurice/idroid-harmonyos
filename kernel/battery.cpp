@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "battery.h"
+#include "swap_record.h"
 
 #include <pthread.h>
 
@@ -150,4 +151,48 @@ void after_fork(bool child) {
   g_clients_lock.unlock();
 }
 
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// The battery's interest-notification clients this process serves: each one's notifier (in
+// the arena), the generation it last heard of and its references. A restored process starts
+// the watcher again from the lowest generation.
+namespace {
+void battery_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("BATT"));
+  w.put(g_watching);
+  w.put(static_cast<uint32_t>(g_clients.size()));
+  w.put(g_clients.data(), g_clients.size() * sizeof(Client));
+  w.end();
+}
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"battery", false, 0, ""};
+  std::lock_guard<std::mutex> hold(g_clients_lock);
+  const size_t at = w.size();
+  battery_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  g_clients.clear();
+  swaprec::Reader r(first);
+  bool watching;
+  uint32_t n;
+  if (!r.open(swaprec::tag("BATT")) || !r.get(watching) || !r.get(n) || n > 65536) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  g_clients.resize(n);
+  if (!r.get(g_clients.data(), n * sizeof(Client))) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  swaprec::Writer again;
+  battery_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
+}
 }  // namespace idroid::battery

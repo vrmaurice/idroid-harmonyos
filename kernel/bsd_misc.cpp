@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "swap_record.h"
 #include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
@@ -36,6 +37,14 @@ namespace idroid::trap {
 // IOPOL_SCOPE_THREAD policies of the calling thread (iopolicysys).
 thread_local int32_t t_iopol[32]{};
 int32_t* thread_iopol_slot() { return t_iopol; }
+
+namespace {
+// Process state of the calls below, in the swap record (STAT).
+std::atomic<int32_t> g_iopol[3][32]{};  // iopolicysys: the process's and darwin-bg scopes
+std::atomic<uint32_t> g_next_work_interval{1};
+swaprec::Static s_iopol{"iopol", g_iopol, sizeof g_iopol};
+swaprec::Static s_work_interval{"work_interval", &g_next_work_interval, sizeof g_next_work_interval};
+}  // namespace
 namespace {
 
 using namespace idroid::gen;
@@ -45,6 +54,7 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 
 std::atomic<uint64_t> g_next_coalition{100};
+swaprec::Static s_next_coalition{"next_coalition", &g_next_coalition, sizeof g_next_coalition};
 
 // Personas (usermanagerd registers them; others look them up). Kept in the shared arena so
 // every process sees the same set; no process is ever in a persona (PIDINFO/GET: ESRCH).
@@ -468,8 +478,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           if (!a[2] || a[3] < sizeof(CreateParams)) { *out = Sys::fail(d::EINVAL_); return true; }
           CreateParams p;
           memcpy(&p, gp<uint8_t>(a[2]), sizeof p);
-          static std::atomic<uint32_t> next{1};
-          p.id = static_cast<uint64_t>(getpid()) << 32 | next.fetch_add(1);
+          p.id = static_cast<uint64_t>(getpid()) << 32 | g_next_work_interval.fetch_add(1);
           p.port = (p.flags & 0x1 /*JOINABLE*/) ? ipc::kobject_port(mig::Kobj::kWorkInterval, p.flags) : 0;
           memcpy(gp<uint8_t>(a[2]), &p, sizeof p);
           *out = Sys::ok(0);
@@ -497,7 +506,6 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (cmd, struct _iopol_param_t* {iop_scope, iop_iotype, iop_policy}):
       // IOPOL_CMD_GET 1, IOPOL_CMD_SET 2.
       // Scope: IOPOL_SCOPE_PROCESS 0, IOPOL_SCOPE_THREAD 1, IOPOL_SCOPE_DARWIN_BG 2.
-      static std::atomic<int32_t> g_iopol[3][32]{};
       if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
       int32_t p[3];
       memcpy(p, gp<uint8_t>(a[1]), sizeof p);

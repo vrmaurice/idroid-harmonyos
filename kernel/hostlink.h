@@ -192,4 +192,7 @@ int volume_open(bool cloexec);
 void volume_before_fork();
 void volume_after_fork(bool child);
 
+// What this process holds that only its own host process can (the swap record refuses).
+int swap_holds();
+
 }  // namespace idroid::hostlink

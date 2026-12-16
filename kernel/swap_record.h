@@ -73,12 +73,29 @@ struct RoundTrip {
   char why[96];
 };
 
+// A static of ikernel's that is process state and is copied as bytes (the STAT section): a
+// counter, a limit, a small table. Registered at namespace scope, never in a function, so
+// that every process, launchd's (which restores) among them, has the same list.
+struct Static {
+  const char* name;
+  void* p;
+  size_t n;
+  size_t (*used)();  // the bytes in use, from the start; null: all n
+  Static* next;
+  Static(const char* name, void* p, size_t n, size_t (*used)() = nullptr);
+};
+inline Static* g_statics = nullptr;
+
+RoundTrip statics_round_trip(Writer& w);
+
 }  // namespace idroid::swaprec
 
 namespace idroid {
 namespace kevent { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
 namespace ipc { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
 namespace iokit { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace battery { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace wifi { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
 namespace memobj { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
 namespace iosurface { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
 namespace vm { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
@@ -96,5 +113,8 @@ swaprec::RoundTrip threads_context_round_trip(swaprec::Writer& w);
 swaprec::RoundTrip thread_locals_round_trip(swaprec::Writer& w);
 
 // Every module's round trip, in order; logs a line for the process. False when one failed.
+// Refuses a swap while the process holds what only its host process can: a GPU context,
+// fileports, POSIX locks, an armed itimer, asynchronous I/O, host-link clients.
+swaprec::RoundTrip swap_eligibility_round_trip(swaprec::Writer& w);
 bool swap_round_trip_all();
 }  // namespace idroid

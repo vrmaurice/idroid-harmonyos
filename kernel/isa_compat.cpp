@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "isa_compat.h"
+#include "swap_record.h"
 
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
@@ -134,6 +135,10 @@ bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
 // copied, and only what the Mach-O header calls instructions is looked at. PACGA and FJCVTZS have no
 // plain form and go on being done in software.
 plain_forms::CodeRanges g_ranges;
+swaprec::Static s_ranges{"plain_ranges", &g_ranges, sizeof g_ranges, [] {
+                           return offsetof(plain_forms::CodeRanges, ranges) +
+                                  sizeof(g_ranges.ranges[0]) * static_cast<size_t>(g_ranges.count);
+                         }};
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {

@@ -79,4 +79,7 @@ bool call(int num, const uint64_t* a, trap::Sys* out, const Ops& ops);
 // Discards all tracked requests and resets lock state (in a forked child or on exec).
 void reset();
 
+// What this process holds that only its own host process can (the swap record refuses).
+int swap_holds();
+
 }  // namespace idroid::bsd_aio

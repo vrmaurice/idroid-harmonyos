@@ -857,15 +857,27 @@ void vm_save(swaprec::Writer& w) {
   w.put(h);
   w.put(g_ro_ranges, sizeof(Range) * static_cast<size_t>(g_nro_ranges));
   w.put(g_host_holes, sizeof(Range) * static_cast<size_t>(g_nhost_holes));
+  // As runs of equal words that are not zero (the shared cache alone is thousands of full
+  // words in a row).
   constexpr uint32_t kWords = kMaxPages / 64;
   uint32_t n = 0;
-  for (uint32_t i = 0; i < kWords; ++i) n += g_bits[i] != 0;
+  for (uint32_t i = 0; i < kWords;) {
+    if (!g_bits[i]) { ++i; continue; }
+    uint32_t j = i + 1;
+    while (j < kWords && g_bits[j] == g_bits[i]) ++j;
+    ++n;
+    i = j;
+  }
   w.put(n);
-  for (uint32_t i = 0; i < kWords; ++i)
-    if (g_bits[i]) {
-      w.put(i);
-      w.put(g_bits[i]);
-    }
+  for (uint32_t i = 0; i < kWords;) {
+    if (!g_bits[i]) { ++i; continue; }
+    uint32_t j = i + 1;
+    while (j < kWords && g_bits[j] == g_bits[i]) ++j;
+    w.put(i);
+    w.put(j - i);
+    w.put(g_bits[i]);
+    i = j;
+  }
   w.end();
 }
 }  // namespace
@@ -903,10 +915,10 @@ swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   uint32_t n;
   if (!r.get(n)) return bad();
   for (uint32_t k = 0; k < n; ++k) {
-    uint32_t i;
+    uint32_t i, count;
     uint64_t bits;
-    if (!r.get(i) || i >= kWords || !r.get(bits)) return bad();
-    g_bits[i] = bits;
+    if (!r.get(i) || !r.get(count) || i >= kWords || count > kWords - i || !r.get(bits)) return bad();
+    for (uint32_t m = 0; m < count; ++m) g_bits[i + m] = bits;
   }
   swaprec::Writer again;
   vm_save(again);

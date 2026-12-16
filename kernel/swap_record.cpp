@@ -2,6 +2,8 @@
 
 #include "swap_record.h"
 
+#include <algorithm>
+
 #include <cstdio>
 
 #include "log.h"
@@ -53,6 +55,79 @@ bool Reader::get(void* p, size_t n) {
   return true;
 }
 
+Static::Static(const char* name_, void* p_, size_t n_, size_t (*used_)())
+    : name(name_), p(p_), n(n_), used(used_), next(g_statics) {
+  g_statics = this;
+}
+
+namespace {
+
+void statics_save(Writer& w) {
+  w.begin(tag("STAT"));
+  for (const Static* s = g_statics; s; s = s->next) {
+    const size_t u = s->used ? std::min(s->used(), s->n) : s->n;
+    const uint32_t len = static_cast<uint32_t>(strlen(s->name));
+    w.put(len);
+    w.put(s->name, len);
+    w.put(static_cast<uint64_t>(u));
+    w.put(s->p, u);
+  }
+  w.end();
+}
+
+}  // namespace
+
+RoundTrip statics_round_trip(Writer& w) {
+  RoundTrip t{"statics", false, 0, ""};
+  const size_t at = w.size();
+  statics_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  // Tear down what was written of each, then put it back by name.
+  {
+    Reader r(first);
+    r.open(tag("STAT"));
+    for (Static* s = g_statics; s; s = s->next) {
+      uint32_t len;
+      uint64_t u;
+      char name[96];
+      if (!r.get(len) || len >= sizeof name || !r.get(name, len) || !r.get(u) || u > s->n) break;
+      std::vector<uint8_t> skip(u);
+      r.get(skip.data(), u);
+      memset(s->p, 0, u);
+    }
+  }
+  Reader r(first);
+  if (!r.open(tag("STAT"))) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  uint32_t len;
+  while (r.get(len)) {
+    char name[96];
+    uint64_t u;
+    if (len >= sizeof name || !r.get(name, len) || !r.get(u)) {
+      snprintf(t.why, sizeof t.why, "unreadable");
+      return t;
+    }
+    name[len] = 0;
+    Static* s = g_statics;
+    while (s && strcmp(s->name, name) != 0) s = s->next;
+    if (!s || u > s->n || !r.get(s->p, u)) {
+      snprintf(t.why, sizeof t.why, "no static %s here", name);
+      return t;
+    }
+  }
+  Writer again;
+  statics_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
+}
+
 }  // namespace swaprec
 
 bool swap_round_trip_all() {
@@ -62,7 +137,8 @@ bool swap_round_trip_all() {
       kevent::swap_round_trip(w),    ipc::swap_round_trip(w),     trap::bsd_swap_round_trip(w),
       thread_locals_round_trip(w),   iokit::swap_round_trip(w),   memobj::swap_round_trip(w),
       iosurface::swap_round_trip(w), vm::swap_round_trip(w),      loader::swap_round_trip(w),
-      trap::net_swap_round_trip(w),
+      trap::net_swap_round_trip(w),  battery::swap_round_trip(w),  wifi::swap_round_trip(w),
+      swaprec::statics_round_trip(w), swap_eligibility_round_trip(w),
   };
   char line[1024];
   int n = 0;

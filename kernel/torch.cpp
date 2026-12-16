@@ -624,4 +624,10 @@ void after_fork(bool child) {
   g_devs_lock.unlock();
 }
 
+
+// The swap record: torch devices this process opened (watched by its own thread).
+int swap_holds() {
+  std::lock_guard<std::mutex> hold(g_devs_lock);
+  return static_cast<int>(g_devs.size()) + (g_watching ? 1 : 0);
+}
 }  // namespace idroid::torch

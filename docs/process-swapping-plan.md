@@ -1,6 +1,6 @@
 # Process swapping: a plan
 
-*Draft, 2026-12-16. Phases 0 and 1 are done and phase 2 is under way (results below); phases 3–5 are not started.*
+*Draft, 2026-12-16. Phases 0–2 are done (results below); phases 3–5 are not started.*
 
 ## Why
 
@@ -254,7 +254,11 @@ section and writes it again, and the two must match.
 | `MOBJ` | memory-entry mappings, CoW guards, out-of-line region notes | torn down and rebuilt |
 | `IOSF` | IOSurface mappings | torn down and rebuilt |
 | `VMAP` | guest page bitmap (set words only), cursors, read-only cache ranges, host holes | torn down and rebuilt |
-| `NETS` | loopback datagram peers by port, inert control sockets | torn down and rebuilt |
+| `NETS` | loopback datagram peers, inert control sockets, network-statistics sockets with their watches, NECP descriptors with their clients and flows (rebuilt into new mappings), the route watch | torn down and rebuilt |
+| `BATT` | the battery's interest-notification clients (notifier, generation, references) | torn down and rebuilt |
+| `WIFI` | kernel-event sockets and how far their watcher has delivered | torn down and rebuilt |
+| `STAT` | registered statics (`swaprec::Static`): the guest's RLIMIT_NOFILE, I/O policies, wait-token and ID counters, dynamic sysctls, rewritten-code ranges, the image fd, files the kernel opened | zeroed and put back |
+| `ELIG` | what only this host process can hold: a GPU context, fileports, POSIX locks, an armed itimer, asynchronous I/O, the torch, the audio link | checked: any of them refuses the swap |
 | `LOAD` | shared cache layout and writable segments (a new process forked from launchd must have the same) | compared only |
 
 Also in this step:
@@ -269,20 +273,42 @@ crash.** That includes chronod (a sync wait) and SpringBoard: a 180 KB record co
 threads with registers and a 130 KB kevent section. Records run from 6 KB to 180 KB, with a
 median of 13 KB.
 
-**With all 14 sections (10 drills): 359 of 360 freezes succeeded, 299 records rebuilt, and
-nothing crashed.** The other 60 are processes the record refuses on purpose:
+### Audit of process state (2026-12-16)
+
+Every `thread_local` (29) and file-scope or function `static` (about 310) in `kernel/` was
+checked against the record. A restored process is a fork of launchd's process, so it starts
+with launchd's values: anything this process changed since its own exec must be recorded or
+rebuilt. The rest fall into these groups:
+- arena pointers and boot configuration, the same in every process;
+- caches and log suppression, which can start empty;
+- per-call scratch buffers and diagnostics;
+- state only HID, GPU or host-link processes have, which never swap.
+
+What was missing is now recorded:
+- each thread's own cwd, assumed identity, I/O policies and workqueue worker (`TTLS`, found
+  through `ThreadHost::tl_*`);
+- about a dozen process statics (`STAT`), moved out of functions to namespace scope so that
+  launchd's process registers the same list;
+- battery clients and Wi-Fi event sockets (`BATT`, `WIFI`), first refused, then recorded;
+- NECP descriptors and network-statistics sockets (`NETS`), which made configd, securityd,
+  Spotlight, launchd and SpringBoard recordable.
+
+The VM bitmap is written as runs of equal words, which took it from 282 KB to 3.5 KB.
+
+**Result (10 drills): 358 of 358 freezes, 341 records rebuilt, no crash.** The other 17 were
+refused on purpose:
 - backboardd holds HID connections and services;
-- launchd, configd, securityd, SpringBoard and Spotlight hold NECP descriptors or
-  network-statistics sockets.
+- audiomxd holds the audio link.
 
-The one failed freeze was an xpcproxy in `mach_msg2` (trap 47) during its one-thread setup.
-SpringBoard's record is the largest at 465 KB, of which 286 KB is the VM bitmap.
+Neither ever swaps. Records run from 27 KB to 190 KB (SpringBoard), median 36 KB.
 
-Still to do before phase 3:
-- NECP and nstat state, if configd, securityd or Spotlight are to be swapped (the rest of
-  that list is core and never swaps);
-- the epoll registrations, made again in the new process from the knotes' `edge_*` fields;
-- the host sigactions, from the `SIGS` table.
+One earlier boot showed 14 securityd threads spinning in `mach_msg` receive (minutes of
+system time, already before the first drill). It did not happen again, and it is a separate
+bug from swapping.
+
+Still to do in phase 3: start the battery and Wi-Fi watcher threads again, make every epoll
+registration again from the knotes' `edge_*` fields, and reinstall the host sigactions from
+the `SIGS` table.
 
 ## Risks
 

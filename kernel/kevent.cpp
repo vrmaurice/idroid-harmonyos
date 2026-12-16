@@ -442,6 +442,10 @@ bool persistent_edge(uint16_t flags) {
 
 constexpr int kEdgeFdMin = 900;
 uint64_t edge_generation;
+// The last workloop sync wait's token (apply_workloop): a frozen wait keeps its token.
+uint32_t g_next_wait_token = 0;
+swaprec::Static s_edge_generation{"edge_generation", &edge_generation, sizeof edge_generation};
+swaprec::Static s_wait_token{"wl_wait_token", &g_next_wait_token, sizeof g_next_wait_token};
 int register_edge(int i, int fd) {
   Knote& k = g_knotes[i];
   mark_tracked_fd(fd);
@@ -1433,8 +1437,7 @@ int apply_workloop(int kq, const Kev& c, bool abortable = false) {
       }
       // The waker deletes the knote (EV_DELETE) and the slot may go to a new knote before
       // this thread runs again: the token tells this wait's knote from a later tenant.
-      static uint32_t next_token = 0;
-      token = ++next_token ? next_token : ++next_token;
+      token = ++g_next_wait_token ? g_next_wait_token : ++g_next_wait_token;
       g_knotes[i].wait_token = token;
     }
     auto mine = [&] { return g_knotes[i].used && g_knotes[i].wait_token == token; };

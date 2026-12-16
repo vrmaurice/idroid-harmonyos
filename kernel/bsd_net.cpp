@@ -2447,11 +2447,24 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
 }
 
 // ---- the swap record (swap_record.h) --------------------------------------------------------
-// The loopback datagram peers kept by local port, and which control sockets answer nothing.
-// NECP descriptors and network-statistics control sockets (mapped state, peers served
-// here) rule a swap out for now.
+// The loopback datagram peers kept by local port, which control sockets answer nothing, the
+// network-statistics control sockets (their peers stay open: the guest reads the other end)
+// and the NECP descriptors: their numbers, and their clients and flows. Only what is in use
+// of each NECP table is written; it is rebuilt into a new mapping (a descriptor this process
+// shares with a fork's child would stop being shared, and a guest fork is rare).
 namespace {
-bool net_save(swaprec::Writer& w, char* why, size_t why_len) {
+struct CtlHead {
+  int32_t fd, peer;
+  uint32_t ctl_id, nwatches, nannounced, nremoved;
+};
+struct NecpHead {
+  uint32_t nfds;
+  uint64_t nclients, nflows;
+  bool signalled, up;
+  uint32_t source;
+};
+
+void net_save(swaprec::Writer& w) {
   w.begin(swaprec::tag("NETS"));
   uint64_t inert[kInertBits / 64];
   for (int i = 0; i < kInertBits / 64; ++i) inert[i] = g_inert_ctl[i].load(std::memory_order_relaxed);
@@ -2464,51 +2477,121 @@ bool net_save(swaprec::Writer& w, char* why, size_t why_len) {
       w.put(static_cast<uint16_t>(port));
       w.put(peer);
     }
-  uint64_t ctl, necp;
-  {
-    std::lock_guard<std::mutex> lock(g_ctl_lock);
-    ctl = g_ctl_sockets.size();
+  const bool flags[3] = {g_has_routes.load(), g_has_loopback.load(), g_has_nstat.load()};
+  w.put(flags);
+  w.put(static_cast<uint32_t>(g_ctl_sockets.size()));
+  for (const CtlSocket& c : g_ctl_sockets) {
+    CtlHead h{c.fd, c.peer, c.ctl_id, static_cast<uint32_t>(c.watches.size()),
+              static_cast<uint32_t>(c.announced.size()), static_cast<uint32_t>(c.removed.size())};
+    w.put(h);
+    w.put(c.watches.data(), c.watches.size() * sizeof(NstatWatch));
+    w.put(c.announced.data(), c.announced.size() * sizeof(uint64_t));
+    w.put(c.removed.data(), c.removed.size() * sizeof(uint64_t));
   }
-  {
-    std::lock_guard<std::mutex> lock(g_necp_lock);
-    necp = g_necp.size() + (g_route_source >= 0);
+  w.put(g_has_necp.load());
+  w.put(g_route_source);
+  w.put(static_cast<uint32_t>(g_necp.size()));
+  for (const NecpDescriptor& d : g_necp) {
+    NecpState& st = *d.state;
+    shm::Hold hold(st.lock);
+    NecpHead h{};
+    h.nfds = static_cast<uint32_t>(d.fds.size());
+    h.nclients = st.nclients.load();
+    h.nflows = st.nflows;
+    h.signalled = st.signalled;
+    h.up = st.up;
+    h.source = st.source;
+    w.put(h);
+    w.put(d.fds.data(), d.fds.size() * sizeof(NecpDescriptor::Fd));
+    w.put(st.client, h.nclients * sizeof(NecpClient));
+    w.put(st.flow, h.nflows * sizeof(NecpFlow));
   }
-  w.put(ctl);
-  w.put(necp);
   w.end();
-  if (ctl || necp) snprintf(why, why_len, "holds NECP or network-statistics sockets");
-  return !ctl && !necp;
 }
 }  // namespace
 
 swaprec::RoundTrip net_swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"net", false, 0, ""};
+  std::lock_guard<std::mutex> ctl_hold(g_ctl_lock);
+  std::lock_guard<std::mutex> necp_hold(g_necp_lock);
   const size_t at = w.size();
-  const bool clean = net_save(w, t.why, sizeof t.why);
+  net_save(w);
   t.bytes = w.size() - at;
-  if (!clean) return t;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  // Tear down. The descriptors' fds, the control sockets' peers and the route watch stay
+  // open: they are the process's descriptors, which a swap hands over by number.
   for (auto& b : g_inert_ctl) b.store(0, std::memory_order_relaxed);
   for (auto& p : g_lo_peers)
     if (p.load(std::memory_order_relaxed)) p.store(0, std::memory_order_relaxed);
+  g_ctl_sockets.clear();
+  std::vector<NecpDescriptor> old_necp;
+  old_necp.swap(g_necp);  // unmapped once the new ones are checked
   swaprec::Reader r(first);
-  uint64_t inert[kInertBits / 64];
-  uint32_t n;
-  auto bad = [&] {
-    snprintf(t.why, sizeof t.why, "unreadable");
+  auto bad = [&](const char* why) {
+    snprintf(t.why, sizeof t.why, "%s", why);
+    if (g_necp.empty()) g_necp.swap(old_necp);  // the process keeps its descriptors
     return t;
   };
-  if (!r.open(swaprec::tag("NETS")) || !r.get(inert) || !r.get(n)) return bad();
+  uint64_t inert[kInertBits / 64];
+  uint32_t n;
+  if (!r.open(swaprec::tag("NETS")) || !r.get(inert) || !r.get(n)) return bad("unreadable");
   for (int i = 0; i < kInertBits / 64; ++i) g_inert_ctl[i].store(inert[i], std::memory_order_relaxed);
   for (uint32_t k = 0; k < n; ++k) {
     uint16_t port, peer;
-    if (!r.get(port) || !r.get(peer)) return bad();
+    if (!r.get(port) || !r.get(peer)) return bad("unreadable");
     g_lo_peers[port].store(peer, std::memory_order_relaxed);
   }
+  bool flags[3];
+  if (!r.get(flags) || !r.get(n)) return bad("unreadable");
+  g_has_routes = flags[0];
+  g_has_loopback = flags[1];
+  g_has_nstat = flags[2];
+  for (uint32_t k = 0; k < n; ++k) {
+    CtlHead h;
+    if (!r.get(h) || h.nwatches > 65536 || h.nannounced > (1u << 20) || h.nremoved > (1u << 20))
+      return bad("control socket unreadable");
+    CtlSocket c{h.fd, h.peer, h.ctl_id, {}, {}, {}};
+    c.watches.resize(h.nwatches);
+    c.announced.resize(h.nannounced);
+    c.removed.resize(h.nremoved);
+    if (!r.get(c.watches.data(), h.nwatches * sizeof(NstatWatch)) ||
+        !r.get(c.announced.data(), h.nannounced * sizeof(uint64_t)) ||
+        !r.get(c.removed.data(), h.nremoved * sizeof(uint64_t)))
+      return bad("control socket unreadable");
+    g_ctl_sockets.push_back(std::move(c));
+  }
+  bool has_necp;
+  int route_source;
+  if (!r.get(has_necp) || !r.get(route_source) || !r.get(n)) return bad("unreadable");
+  std::vector<NecpDescriptor> rebuilt;
+  for (uint32_t k = 0; k < n; ++k) {
+    NecpHead h;
+    if (!r.get(h) || h.nfds > 4096 || h.nclients > sizeof(NecpState::client) / sizeof(NecpClient) ||
+        h.nflows > sizeof(NecpState::flow) / sizeof(NecpFlow))
+      return bad("NECP descriptor unreadable");
+    NecpDescriptor d;
+    d.fds.resize(h.nfds);
+    if (!r.get(d.fds.data(), h.nfds * sizeof(NecpDescriptor::Fd))) return bad("NECP descriptor unreadable");
+    void* p = mmap(nullptr, sizeof(NecpState), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return bad("no memory for an NECP table");
+    d.state.reset(new (p) NecpState);
+    NecpState& st = *d.state;
+    if (!r.get(st.client, h.nclients * sizeof(NecpClient)) || !r.get(st.flow, h.nflows * sizeof(NecpFlow)))
+      return bad("NECP descriptor unreadable");
+    st.nclients.store(h.nclients);
+    st.nflows = h.nflows;
+    st.signalled = h.signalled;
+    st.up = h.up;
+    st.source = h.source;
+    rebuilt.push_back(std::move(d));
+  }
+  g_necp.swap(rebuilt);
+  g_has_necp = has_necp;
+  g_route_source = route_source;
   swaprec::Writer again;
-  char why2[96];
-  net_save(again, why2, sizeof why2);
+  net_save(again);
   if (again.bytes() != first) {
+    g_necp.swap(old_necp);
     snprintf(t.why, sizeof t.why, "differs after rebuilding");
     return t;
   }

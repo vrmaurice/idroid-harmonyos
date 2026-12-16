@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "proc.h"
+#include "swap_record.h"
 
 #include "battery.h"
 #include "bsd_aio.h"
@@ -176,6 +177,7 @@ bool may_fork() {
 // This process's host descriptor on its executable (ExecImage::fd), at a high number the
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
 int g_image_fd = -1;
+swaprec::Static s_image_fd{"image_fd", &g_image_fd, sizeof g_image_fd};
 
 // At exec: holds the executable at guest path `gpath` open and records which file it is,
 // for csops to read its signature from that file for as long as the process runs.

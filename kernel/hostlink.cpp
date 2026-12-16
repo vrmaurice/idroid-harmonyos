@@ -1329,4 +1329,7 @@ void changed(bool shown_by_host) {
   pthread_mutex_unlock(&g_lock);
 }
 
+
+// The swap record: the speaker's server (audiomxd) keeps the host's audio link.
+int swap_holds() { return g_audio_owner != 0 && g_audio_owner == getpid(); }
 }  // namespace idroid::hostlink

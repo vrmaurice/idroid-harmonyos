@@ -487,4 +487,11 @@ void reset() {
   g_seq.fetch_add(1, std::memory_order_relaxed);
 }
 
+
+// The swap record: requests not yet reaped (their host I/O runs on this process's threads).
+int swap_holds() {
+  int n = 0;
+  for (const Entry& e : g_entries) n += e.used;
+  return n;
+}
 }  // namespace idroid::bsd_aio

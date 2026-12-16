@@ -8,6 +8,7 @@
 // Darwin ABI struct layouts and ioctl numbers follow XNU headers (sys/sockio.h,
 // net/if.h, sys/kern_event.h) and observed iOS 27.2.1 (24B156) wifid/configd calls.
 #include "wifi.h"
+#include "swap_record.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -178,6 +179,9 @@ struct KevSocket {
 std::mutex g_kev_lock;
 std::vector<KevSocket> g_kev_sockets;
 bool g_kev_watching = false;
+// The last shared event the watcher delivered (g_kev_lock): a restored process's watcher
+// starts after it.
+uint32_t g_kev_seen = 0;
 uint32_t g_kev_id_counter = 1;
 
 uint32_t freq_to_channel(uint32_t freq) {
@@ -321,6 +325,8 @@ void* kev_watch_main(void* arg) {
         copy = g_shared->events[seen % kEventRingSize];
       }
       if (copy.seq == seen) deliver_event_to_local_sockets(copy);
+      std::lock_guard<std::mutex> hold(g_kev_lock);
+      g_kev_seen = seen;
     }
   }
 }
@@ -329,6 +335,7 @@ void ensure_kev_watcher_locked() {
   if (g_kev_watching || !g_shared) return;
   pthread_t t;
   uint32_t start = g_shared->event_seq.load(std::memory_order_acquire);
+  g_kev_seen = start;
   if (create_host_thread(&t, nullptr, kev_watch_main,
                          reinterpret_cast<void*>(static_cast<uintptr_t>(start))) == 0) {
     pthread_detach(t);
@@ -940,4 +947,51 @@ void after_fork(bool child) {
   g_kev_lock.unlock();
 }
 
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// This process's kernel-event sockets and how far its watcher has delivered. A restored
+// process starts the watcher again after g_kev_seen.
+namespace {
+void kev_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("WIFI"));
+  w.put(g_kev_watching);
+  w.put(g_kev_seen);
+  w.put(static_cast<uint32_t>(g_kev_sockets.size()));
+  w.put(g_kev_sockets.data(), g_kev_sockets.size() * sizeof(KevSocket));
+  w.end();
+}
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"wifi", false, 0, ""};
+  std::lock_guard<std::mutex> hold(g_kev_lock);
+  const size_t at = w.size();
+  kev_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  const bool watching = g_kev_watching;
+  g_kev_sockets.clear();
+  g_kev_seen = 0;
+  swaprec::Reader r(first);
+  uint32_t n;
+  bool was_watching;
+  if (!r.open(swaprec::tag("WIFI")) || !r.get(was_watching) || !r.get(g_kev_seen) || !r.get(n) || n > 4096) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  g_kev_sockets.resize(n);
+  if (!r.get(g_kev_sockets.data(), n * sizeof(KevSocket))) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  g_kev_watching = watching;  // (the thread is this process's: in place it keeps running)
+  swaprec::Writer again;
+  kev_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
+}
 }  // namespace idroid::wifi

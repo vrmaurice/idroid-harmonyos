@@ -83,6 +83,18 @@ namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
+// Process state of the calls below, in the swap record (STAT).
+int g_fsevents_wr[8];  // FSEVENTS_CLONE: the pipes' write ends, kept open
+int g_fsevents_n = 0;
+// The guest's RLIMIT_NOFILE, kept apart from the host's (see getrlimit/setrlimit).
+std::atomic<uint64_t> g_nofile_cur{~0ull}, g_nofile_max{~0ull};
+std::atomic<int64_t> g_next_ext_handle{1};  // sandbox extension handles
+swaprec::Static s_fsevents_wr{"fsevents_wr", g_fsevents_wr, sizeof g_fsevents_wr};
+swaprec::Static s_fsevents_n{"fsevents_n", &g_fsevents_n, sizeof g_fsevents_n};
+swaprec::Static s_nofile_cur{"nofile_cur", &g_nofile_cur, sizeof g_nofile_cur};
+swaprec::Static s_nofile_max{"nofile_max", &g_nofile_max, sizeof g_nofile_max};
+swaprec::Static s_ext_handle{"ext_handle", &g_next_ext_handle, sizeof g_next_ext_handle};
+
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
@@ -1686,8 +1698,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           int pfd[2];
           if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
           // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
-          static int g_fsevents_wr[8];
-          static int g_fsevents_n = 0;
           if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
           int32_t rfd = pfd[0];
           memcpy(gp<uint8_t>(out_fd_ptr), &rfd, 4);
@@ -1926,7 +1936,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // Keep the host's RLIMIT_NOFILE intact: ikernel places internal descriptors (log,
       // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
       // the hard limit in an unprivileged process would permanently break them.
-      static std::atomic<uint64_t> g_nofile_cur{~0ull}, g_nofile_max{~0ull};
       if (n == B_setrlimit) {
         memcpy(&rl, gp<uint8_t>(a[1]), 16);
         if (r == RLIMIT_NOFILE) {
@@ -2092,8 +2101,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
         memcpy(args, gp<uint8_t>(a[2]), sizeof args);
         if (args[2]) {
-          static std::atomic<int64_t> next_ext_handle{1};
-          int64_t h = next_ext_handle.fetch_add(1, std::memory_order_relaxed);
+          int64_t h = g_next_ext_handle.fetch_add(1, std::memory_order_relaxed);
           if (!copy_out(args[2], &h, sizeof h)) return Sys::fail(d::EFAULT_);
         }
         // The length includes the trailing NUL. Match the exact class and the path
