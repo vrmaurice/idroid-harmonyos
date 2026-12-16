@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "vm.h"
+#include "swap_record.h"
 
 #include <atomic>
 #include <cerrno>
@@ -829,6 +830,92 @@ bool write_held(uint64_t addr) {
   while (g_holding.load() == 1) shm::wait(&g_holding, 1, 100 * 1000000ll);
   // One taken while the range was held; a fault there long after it is another matter.
   return monotonic_ns() - g_released_ns.load() < 2 * 1000000000ll;
+}
+
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// Which guest pages are taken (the bitmap, as its words that are not zero), the allocation
+// cursors, the read-only cache ranges and the host's holes in the guest range.
+namespace {
+struct VmHead {
+  uint64_t guest_hi, alloc_cur, heap_cur, used_pages, ro_lo, ro_hi;
+  int32_t nro, nholes;
+  bool ro_dirty;
+};
+void vm_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("VMAP"));
+  VmHead h{};
+  h.guest_hi = g_guest_hi;
+  h.alloc_cur = g_alloc_cur;
+  h.heap_cur = g_heap_cur;
+  h.used_pages = g_used_pages.load();
+  h.ro_lo = g_ro_lo;
+  h.ro_hi = g_ro_hi;
+  h.nro = g_nro_ranges;
+  h.nholes = g_nhost_holes;
+  h.ro_dirty = g_ro_dirty.load();
+  w.put(h);
+  w.put(g_ro_ranges, sizeof(Range) * static_cast<size_t>(g_nro_ranges));
+  w.put(g_host_holes, sizeof(Range) * static_cast<size_t>(g_nhost_holes));
+  constexpr uint32_t kWords = kMaxPages / 64;
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < kWords; ++i) n += g_bits[i] != 0;
+  w.put(n);
+  for (uint32_t i = 0; i < kWords; ++i)
+    if (g_bits[i]) {
+      w.put(i);
+      w.put(g_bits[i]);
+    }
+  w.end();
+}
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"vm", false, 0, ""};
+  while (g_lock.test_and_set(std::memory_order_acquire)) {}
+  struct Release {
+    ~Release() { g_lock.clear(std::memory_order_release); }
+  } release;
+  const size_t at = w.size();
+  vm_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  // Tear down: only the bitmap's words that are set (writing all of it would make every page
+  // of it this process's own), the cursors and the counts.
+  constexpr uint32_t kWords = kMaxPages / 64;
+  for (uint32_t i = 0; i < kWords; ++i)
+    if (g_bits[i]) g_bits[i] = 0;
+  g_alloc_cur = g_heap_cur = 0;
+  g_used_pages.store(0);
+  swaprec::Reader r(first);
+  VmHead h;
+  auto bad = [&] {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  };
+  if (!r.open(swaprec::tag("VMAP")) || !r.get(h) || h.nro < 0 || h.nro > kMaxRoRanges || h.nholes < 0 ||
+      h.nholes > kMaxHostHoles || !r.get(g_ro_ranges, sizeof(Range) * static_cast<size_t>(h.nro)) ||
+      !r.get(g_host_holes, sizeof(Range) * static_cast<size_t>(h.nholes)))
+    return bad();
+  g_alloc_cur = h.alloc_cur;
+  g_heap_cur = h.heap_cur;
+  g_used_pages.store(h.used_pages);
+  uint32_t n;
+  if (!r.get(n)) return bad();
+  for (uint32_t k = 0; k < n; ++k) {
+    uint32_t i;
+    uint64_t bits;
+    if (!r.get(i) || i >= kWords || !r.get(bits)) return bad();
+    g_bits[i] = bits;
+  }
+  swaprec::Writer again;
+  vm_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
 }
 
 }  // namespace idroid::vm

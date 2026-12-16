@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#include <string>
+#include "threads.h"
+#include "path.h"
 #include "swap_record.h"
 #include "census.h"
 
@@ -884,6 +887,110 @@ void contexts_save(swaprec::Writer& w, int* dormant_out) {
 
 }  // namespace
 
+namespace {
+
+// Each frozen thread's thread_local state (ThreadHost::tl_*), and the process's working
+// directory.
+struct TlsRec {
+  int32_t host_tid, assumed_by;
+  proc::Cred cred;
+  int32_t iopol[32];
+  uint8_t worker;
+  threads::WorkerRec w;
+  uint32_t cwd_len;
+};
+
+void tls_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("TTLS"));
+  const char* pcwd = path::process_cwd_buffer();
+  const uint32_t plen = static_cast<uint32_t>(strnlen(pcwd, path::kMax));
+  w.put(plen);
+  w.put(pcwd, plen);
+  int32_t n = 0;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    n += th && frozen_standing(th);
+  }
+  w.put(n);
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th || !frozen_standing(th)) continue;
+    TlsRec r;
+    memset(&r, 0, sizeof r);
+    r.host_tid = th->host_tid;
+    r.assumed_by = *th->tl_assumed_by;
+    r.cred = *static_cast<proc::Cred*>(th->tl_cred);
+    memcpy(r.iopol, th->tl_iopol, sizeof r.iopol);
+    if (void* wk = *th->tl_worker) {
+      r.worker = 1;
+      threads::worker_record(wk, &r.w);
+    }
+    const std::string& cwd = *static_cast<std::string*>(th->tl_cwd);
+    r.cwd_len = static_cast<uint32_t>(cwd.size());
+    w.put(r);
+    w.put(cwd.data(), cwd.size());
+  }
+  w.end();
+}
+
+}  // namespace
+
+swaprec::RoundTrip thread_locals_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"tls", false, 0, ""};
+  const size_t at = w.size();
+  tls_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  // Tear down: the process's working directory, and each frozen thread's state.
+  char* pcwd = path::process_cwd_buffer();
+  char saved_cwd[path::kMax];
+  memcpy(saved_cwd, pcwd, path::kMax);
+  memset(pcwd, 0, path::kMax);
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th || !frozen_standing(th)) continue;
+    static_cast<std::string*>(th->tl_cwd)->clear();
+    *th->tl_assumed_by = 0;
+    *static_cast<proc::Cred*>(th->tl_cred) = {};
+    memset(th->tl_iopol, 0, 32 * sizeof(int32_t));
+    if (void* wk = *th->tl_worker) threads::worker_apply(wk, threads::WorkerRec{});
+  }
+  auto fail = [&](const char* why) {
+    snprintf(t.why, sizeof t.why, "%s", why);
+    if (!pcwd[0]) memcpy(pcwd, saved_cwd, path::kMax);  // the process must not lose its directory
+    return t;
+  };
+  swaprec::Reader r(first);
+  uint32_t plen;
+  if (!r.open(swaprec::tag("TTLS")) || !r.get(plen) || plen >= path::kMax || !r.get(pcwd, plen)) return fail("cwd");
+  pcwd[plen] = 0;
+  int32_t n;
+  if (!r.get(n)) return fail("count");
+  for (int32_t k = 0; k < n; ++k) {
+    TlsRec rec;
+    if (!r.get(rec) || rec.cwd_len >= path::kMax) return fail("thread unreadable");
+    std::string cwd(rec.cwd_len, '\0');
+    if (!r.get(cwd.data(), rec.cwd_len)) return fail("thread cwd");
+    ThreadHost* th = nullptr;
+    for (auto& slot : g_live) {
+      ThreadHost* c = slot.load(std::memory_order_acquire);
+      if (c && c->host_tid == rec.host_tid && frozen_standing(c)) th = c;
+    }
+    if (!th) return fail("thread gone");
+    *static_cast<std::string*>(th->tl_cwd) = cwd;
+    *th->tl_assumed_by = rec.assumed_by;
+    *static_cast<proc::Cred*>(th->tl_cred) = rec.cred;
+    memcpy(th->tl_iopol, rec.iopol, sizeof rec.iopol);
+    if (rec.worker != (*th->tl_worker != nullptr)) return fail("worker");
+    if (rec.worker) threads::worker_apply(*th->tl_worker, rec.w);
+  }
+  swaprec::Writer again;
+  tls_save(again);
+  if (again.bytes() != first) return fail("differs after rebuilding");
+  t.ok = true;
+  return t;
+}
+
 swaprec::RoundTrip signals_swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"signals", false, 0, ""};
   SigActHold hold;
@@ -1243,6 +1350,10 @@ ThreadHost* thread_prepare() {
   th->swap_abort = th->swap_rewound = th->swap_frozen = th->swap_keep_changes = 0;
   th->swap_wl_knote = 0;
   th->swap_wl_token = 0;
+  th->tl_cwd = path::thread_cwd_slot();
+  proc::thread_identity_slots(&th->tl_assumed_by, &th->tl_cred);
+  th->tl_iopol = trap::thread_iopol_slot();
+  th->tl_worker = threads::thread_worker_slot();
   th->magic = ThreadHost::kMagic;
   uint64_t x18;
   asm volatile("mov %0, x18" : "=r"(x18));

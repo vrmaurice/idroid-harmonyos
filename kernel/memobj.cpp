@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "memobj.h"
+#include "swap_record.h"
 #include "census.h"
 
 #include <fcntl.h>
@@ -2096,4 +2097,60 @@ bool on_remote_fault(uint64_t fault_addr) {
 
 // The swap census: memory-entry mappings and CoW guards this process keeps.
 void census(Census& c) { c.add("local_maps", g_local_used); }
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// The process's memory-entry mappings and CoW guards (each names a mem-<id> file by its entry,
+// in the arena), and the region notes for out-of-line message memory.
+namespace {
+void memobj_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("MOBJ"));
+  w.put(g_local_used);
+  w.put(g_local, sizeof(LocalMap) * static_cast<size_t>(g_local_used));
+  w.put(g_local_count.load());
+  w.put(g_cow_count.load());
+  RegionNotes::Snapshot notes;
+  memset(&notes, 0, sizeof notes);
+  g_regions.snapshot(&notes);
+  w.put(notes);
+  w.end();
+}
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"memobj", false, 0, ""};
+  LocalGuard hold;
+  const size_t at = w.size();
+  memobj_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  const int used = g_local_used;
+  memset(g_local, 0, sizeof(LocalMap) * static_cast<size_t>(used));
+  g_local_used = 0;
+  RegionNotes::Snapshot none;
+  memset(&none, 0, sizeof none);
+  g_regions.restore(none);
+  swaprec::Reader r(first);
+  int n;
+  uint32_t local_count, cow_count;
+  RegionNotes::Snapshot notes;
+  if (!r.open(swaprec::tag("MOBJ")) || !r.get(n) || n < 0 || n > kLocalMaps ||
+      !r.get(g_local, sizeof(LocalMap) * static_cast<size_t>(n)) || !r.get(local_count) || !r.get(cow_count) ||
+      !r.get(notes)) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  g_local_used = n;
+  g_local_count.store(local_count);
+  g_cow_count.store(cow_count);
+  g_regions.restore(notes);
+  swaprec::Writer again;
+  memobj_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
+}
+
 }  // namespace idroid::memobj

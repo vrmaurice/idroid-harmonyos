@@ -160,6 +160,9 @@ void set_shm_parent(const char* dir) {
 const char* shm_dir() { return g_shm; }
 const char* cwd() { return t_cwd.empty() ? g_cwd : t_cwd.c_str(); }
 
+void* thread_cwd_slot() { return &t_cwd; }
+char* process_cwd_buffer() { return g_cwd; }
+
 int chdir(const char* guest, bool thread) {
   char host[kMax], resolved[kMax];
   if (int e = resolve(guest, true, host, resolved)) return e;

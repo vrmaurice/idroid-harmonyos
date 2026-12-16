@@ -69,6 +69,15 @@ struct ThreadHost {
   // so that the call made again goes on with the same wait (kevent.cpp).
   int32_t swap_wl_knote;
   uint32_t swap_wl_token;
+  // This thread's thread_local state elsewhere in ikernel, for the swap record (another
+  // thread writes and rebuilds it while this one is frozen): its own working directory
+  // (path.cpp), the identity it assumed (proc.cpp), its I/O policies (bsd_misc.cpp) and its
+  // workqueue worker (threads.cpp). Set by thread_prepare.
+  void* tl_cwd;
+  int32_t* tl_assumed_by;
+  void* tl_cred;
+  int32_t* tl_iopol;
+  void** tl_worker;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);

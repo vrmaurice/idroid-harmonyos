@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "identity.h"
+#include "swap_record.h"
 #include "census.h"
 #include "iokit.h"
 
@@ -3475,4 +3476,103 @@ void census(Census& c) {
   c.add("hid_services", static_cast<long long>(g_hid.size()));
   if (made) c.text("io_classes", classes);
 }
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// This process's IOKit connections and iterators, at their numbers (the numbers are their
+// ports' kobject data, in the arena). A connection with a HID report queue, a FastPath
+// mapping or the home button, and any HID service, rule a swap out: they are tied to this
+// process's threads and mappings.
+namespace {
+struct ConnRec {
+  int32_t node;
+  uint32_t type;
+  uint8_t live_hid;
+};
+
+bool iokit_save(swaprec::Writer& w, ObjectList<Connection>& conns, ObjectList<Iterator>& iters, char* why,
+                size_t why_len) {
+  w.begin(swaprec::tag("IOKT"));
+  bool ok = true;
+  const uint64_t nconn = conns.size();
+  w.put(nconn);
+  for (uint64_t i = 0; i < nconn; ++i) {
+    const Connection* c = conns.at(i);
+    ConnRec r{};
+    r.node = c->node;
+    r.type = c->type;
+    r.live_hid = c->home_button || c->report_queue || c->fast_path;
+    ok = ok && !r.live_hid;
+    w.put(r);
+  }
+  const uint64_t niter = iters.size();
+  w.put(niter);
+  for (uint64_t i = 0; i < niter; ++i) {
+    Iterator* it = iters.at(i);
+    const uint64_t pos = it->pos.load(std::memory_order_relaxed), n = it->items.size();
+    w.put(pos);
+    w.put(n);
+    w.put(it->items.data(), n * sizeof(int));
+  }
+  const uint64_t nhid = g_hid.size();
+  w.put(nhid);
+  w.end();
+  if (nhid) ok = false;
+  if (!ok) snprintf(why, why_len, "holds HID connections or services");
+  return ok;
+}
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"iokit", false, 0, ""};
+  const size_t at = w.size();
+  const bool clean = iokit_save(w, g_conns, g_iters, t.why, sizeof t.why);
+  t.bytes = w.size() - at;
+  if (!clean) return t;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  // The lists only grow and their objects are in use: they are rebuilt into new lists, as a
+  // new process would, and those are compared.
+  ObjectList<Connection> conns;
+  ObjectList<Iterator> iters;
+  struct Free {
+    ObjectList<Connection>& c;
+    ObjectList<Iterator>& i;
+    ~Free() {
+      c.free_all();
+      i.free_all();
+    }
+  } free_lists{conns, iters};
+  swaprec::Reader r(first);
+  uint64_t n;
+  auto bad = [&] {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  };
+  if (!r.open(swaprec::tag("IOKT")) || !r.get(n)) return bad();
+  for (uint64_t i = 0; i < n; ++i) {
+    ConnRec c;
+    if (!r.get(c)) return bad();
+    conns.add(c.node, c.type);
+  }
+  if (!r.get(n)) return bad();
+  for (uint64_t i = 0; i < n; ++i) {
+    uint64_t pos, count;
+    if (!r.get(pos) || !r.get(count) || count > (1u << 20)) return bad();
+    std::vector<int> items(count);
+    if (!r.get(items.data(), count * sizeof(int))) return bad();
+    const uint64_t k = iters.add(std::move(items));
+    iters.at(k)->pos.store(pos, std::memory_order_relaxed);
+  }
+  swaprec::Writer again;
+  char why2[96];
+  const size_t hid = g_hid.size();
+  (void)hid;
+  iokit_save(again, conns, iters, why2, sizeof why2);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
+}
+
 }  // namespace idroid::iokit

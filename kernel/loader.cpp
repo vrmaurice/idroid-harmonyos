@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "swap_record.h"
 #include "identity.h"
 #include "isa_compat.h"
 
@@ -1073,6 +1074,45 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   sp &= ~15ull;
   memcpy(reinterpret_cast<void*>(sp), ptrs, np * 8);
   return sp;
+}
+
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// The shared cache as this process has it mapped: where, which files and segments. A new
+// process forked from launchd's has launchd's, which must be the same (same boot, same
+// cache); the section says what to compare, and is not torn down (fault handlers read it).
+namespace {
+void loader_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("LOAD"));
+  w.put(g_cache);
+  w.put(g_platform);
+  w.put(g_cache_dir);
+  w.put(g_nwr_files);
+  for (int i = 0; i < g_nwr_files; ++i) w.put(g_wr_files[i], strnlen(g_wr_files[i], path::kMax) + 1);
+  w.put(g_nwr_maps);
+  w.put(g_wr_maps, sizeof(WrMap) * static_cast<size_t>(g_nwr_maps));
+  w.put(g_nro_ranges);
+  w.put(g_ro_ranges, sizeof(vm::Range) * static_cast<size_t>(g_nro_ranges));
+  w.put(g_cache_ready);
+  w.put(g_cache_metal);
+  w.end();
+}
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"loader", false, 0, ""};
+  const size_t at = w.size();
+  loader_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  swaprec::Writer again;
+  loader_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "changed while frozen");
+    return t;
+  }
+  t.ok = true;
+  return t;
 }
 
 }  // namespace idroid::loader

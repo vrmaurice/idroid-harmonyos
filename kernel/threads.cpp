@@ -511,6 +511,31 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
 }
 
 
+void** thread_worker_slot() { return reinterpret_cast<void**>(&t_worker); }
+
+void worker_record(const void* worker, WorkerRec* out) {
+  const Worker* w = static_cast<const Worker*>(worker);
+  memset(out, 0, sizeof *out);
+  out->stack_base = w->stack_base;
+  out->port_key = w->port_key;
+  out->wl_id = w->req.wl_id;
+  out->serving_wl = w->serving_wl;
+  out->port = w->port;
+  out->upcall_flags = w->req.upcall_flags;
+  out->constrained = w->constrained;
+}
+
+void worker_apply(void* worker, const WorkerRec& r) {
+  Worker* w = static_cast<Worker*>(worker);
+  w->stack_base = r.stack_base;
+  w->port_key = r.port_key;
+  w->req.wl_id = r.wl_id;
+  w->serving_wl = r.serving_wl;
+  w->port = r.port;
+  w->req.upcall_flags = r.upcall_flags;
+  w->constrained = r.constrained;
+}
+
 // ---- the swap record (swap_record.h) --------------------------------------------------------
 // The workqueue: bsdthread_register's registration, and requests waiting for a thread.
 // Workers are not written: an idle one has nothing to keep (a new process starts threads for

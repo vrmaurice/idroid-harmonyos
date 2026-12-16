@@ -2019,6 +2019,11 @@ Cred& cred() { return assumed() ? t_cred : self().cred; }
 
 bool assumed_identity() { return assumed(); }
 
+void thread_identity_slots(int32_t** assumed_by, void** cred) {
+  *assumed_by = &t_assumed_by;
+  *cred = &t_cred;
+}
+
 int assume_identity(uint32_t uid, uint32_t gid) {
   if (self().cred.euid != 0) return d::EPERM_;
   if (uid == kAuthIdNone) {

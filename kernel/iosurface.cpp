@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "iosurface.h"
+#include "swap_record.h"
 
 #include <mutex>
 #include <new>
@@ -1192,6 +1193,54 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 void cpu_reads(uint32_t id) {
   Local l;
   if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+}
+
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// This process's IOSurface mappings (each an ios-<id> file at an address of its own). One in
+// the GPU host's surface RAM rules a swap out: that file is this process's connection's.
+namespace {
+void ios_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("IOSF"));
+  const uint64_t n = g_local.size();
+  w.put(n);
+  w.put(g_local.data(), n * sizeof(Local));
+  w.end();
+}
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"iosurface", false, 0, ""};
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  const size_t at = w.size();
+  ios_save(w);
+  t.bytes = w.size() - at;
+  for (const Local& l : g_local)
+    if (l.in_ram) {
+      snprintf(t.why, sizeof t.why, "maps the GPU host's surface RAM");
+      return t;
+    }
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  g_local.clear();
+  swaprec::Reader r(first);
+  uint64_t n;
+  if (!r.open(swaprec::tag("IOSF")) || !r.get(n) || n > 65536) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  g_local.resize(n);
+  if (!r.get(g_local.data(), n * sizeof(Local))) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  swaprec::Writer again;
+  ios_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
 }
 
 }  // namespace idroid::iosurface

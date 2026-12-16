@@ -79,4 +79,7 @@ int32_t audit_auid_of(int32_t asid);
 const char* bsd_name(int num);
 const char* mach_name(int num);
 
+// The calling thread's IOPOL_SCOPE_THREAD policies (32), for the swap record.
+int32_t* thread_iopol_slot();
+
 }  // namespace idroid::trap

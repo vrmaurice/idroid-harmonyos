@@ -132,6 +132,9 @@ inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_N
 int assume_identity(uint32_t uid, uint32_t gid);
 // Whether the calling thread acts as an identity it assumed (settid), not as its process.
 bool assumed_identity();
+// Where the calling thread keeps its assumed identity (pid assumed by, Cred), for the swap
+// record.
+void thread_identity_slots(int32_t** assumed_by, void** cred);
 // --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd that
 // --only names (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log
 // shows); --system-env KEY=VALUE: added to every program's, whatever --only names (what the

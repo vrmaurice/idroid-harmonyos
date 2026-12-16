@@ -60,6 +60,9 @@ bool swap_round_trip_all() {
   swaprec::RoundTrip r[] = {
       threads_context_round_trip(w), signals_swap_round_trip(w), threads::swap_round_trip(w),
       kevent::swap_round_trip(w),    ipc::swap_round_trip(w),     trap::bsd_swap_round_trip(w),
+      thread_locals_round_trip(w),   iokit::swap_round_trip(w),   memobj::swap_round_trip(w),
+      iosurface::swap_round_trip(w), vm::swap_round_trip(w),      loader::swap_round_trip(w),
+      trap::net_swap_round_trip(w),
   };
   char line[1024];
   int n = 0;

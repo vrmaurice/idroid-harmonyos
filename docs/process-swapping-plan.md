@@ -249,6 +249,13 @@ section and writes it again, and the two must match.
 | `KEVT` | every kqueue and knote at its slot (the slots are the epoll and port-hook cookies), socket tables; the workloop hash and timer list are rebuilt | torn down and rebuilt |
 | `IPCT` | task slot and armed mk_timer list | rebuilt |
 | `BSDS` | psynch mutex grants, ulock waiter counts, rwlock sequence state | torn down and rebuilt |
+| `TTLS` | each frozen thread's thread_locals (own cwd, assumed identity, I/O policies, workqueue worker) and the process's cwd | torn down and rebuilt |
+| `IOKT` | IOKit connections and iterators at their numbers | rebuilt into new lists and compared |
+| `MOBJ` | memory-entry mappings, CoW guards, out-of-line region notes | torn down and rebuilt |
+| `IOSF` | IOSurface mappings | torn down and rebuilt |
+| `VMAP` | guest page bitmap (set words only), cursors, read-only cache ranges, host holes | torn down and rebuilt |
+| `NETS` | loopback datagram peers by port, inert control sockets | torn down and rebuilt |
+| `LOAD` | shared cache layout and writable segments (a new process forked from launchd must have the same) | compared only |
 
 Also in this step:
 - **Workloop sync waits** (`kevent_id` `NOTE_WL_SYNC_WAIT`) now freeze. The thread keeps its
@@ -262,10 +269,20 @@ crash.** That includes chronod (a sync wait) and SpringBoard: a 180 KB record co
 threads with registers and a 130 KB kevent section. Records run from 6 KB to 180 KB, with a
 median of 13 KB.
 
-Still to write: IOKit connections and iterators, memory-entry and IOSurface mappings, socket
-and NECP tables (`bsd_net.cpp`), cwd and per-thread identity (`path.cpp`, `t_cred`), the VM
-bitmap and shared-cache layout, image and codesign state. For phase 3, every epoll
-registration must also be made again in the new process, from the knotes' `edge_*` fields.
+**With all 14 sections (10 drills): 359 of 360 freezes succeeded, 299 records rebuilt, and
+nothing crashed.** The other 60 are processes the record refuses on purpose:
+- backboardd holds HID connections and services;
+- launchd, configd, securityd, SpringBoard and Spotlight hold NECP descriptors or
+  network-statistics sockets.
+
+The one failed freeze was an xpcproxy in `mach_msg2` (trap 47) during its one-thread setup.
+SpringBoard's record is the largest at 465 KB, of which 286 KB is the VM bitmap.
+
+Still to do before phase 3:
+- NECP and nstat state, if configd, securityd or Spotlight are to be swapped (the rest of
+  that list is core and never swaps);
+- the epoll registrations, made again in the new process from the knotes' `edge_*` fields;
+- the host sigactions, from the `SIGS` table.
 
 ## Risks
 

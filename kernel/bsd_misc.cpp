@@ -32,6 +32,10 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
+
+// IOPOL_SCOPE_THREAD policies of the calling thread (iopolicysys).
+thread_local int32_t t_iopol[32]{};
+int32_t* thread_iopol_slot() { return t_iopol; }
 namespace {
 
 using namespace idroid::gen;
@@ -494,7 +498,6 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // IOPOL_CMD_GET 1, IOPOL_CMD_SET 2.
       // Scope: IOPOL_SCOPE_PROCESS 0, IOPOL_SCOPE_THREAD 1, IOPOL_SCOPE_DARWIN_BG 2.
       static std::atomic<int32_t> g_iopol[3][32]{};
-      thread_local int32_t t_iopol[32]{};
       if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
       int32_t p[3];
       memcpy(p, gp<uint8_t>(a[1]), sizeof p);

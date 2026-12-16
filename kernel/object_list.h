@@ -32,6 +32,17 @@ class ObjectList {
     const Place p = place(i);
     return &blocks_[p.block][p.at];
   }
+  // Ends every object and gives back the memory, for a list no other thread uses (a
+  // scratch list; a process's own lists live as long as it does).
+  void free_all() {
+    const uint64_t n = size_.load(std::memory_order_relaxed);
+    for (uint64_t i = 0; i < n; ++i) at(i)->~T();
+    for (auto& b : blocks_) {
+      ::operator delete(b);
+      b = nullptr;
+    }
+    size_.store(0, std::memory_order_relaxed);
+  }
   // How many have been made.
   uint64_t size() const { return size_.load(std::memory_order_acquire); }
   // In a fork's child: the lock may be held by a thread that is not here. What that thread was

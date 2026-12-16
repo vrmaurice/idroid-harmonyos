@@ -41,4 +41,15 @@ void kevent_request(bool manager);
 // A workloop has events or a thread request: make sure a thread will serve it.
 void workloop_request(uint64_t id, int32_t qos);
 
+// The swap record: where the calling thread keeps its worker (null: not a workqueue thread),
+// and a worker's state, written and put back.
+struct WorkerRec {
+  uint64_t stack_base, port_key, wl_id, serving_wl;
+  uint32_t port, upcall_flags;
+  bool constrained;
+};
+void** thread_worker_slot();
+void worker_record(const void* worker, WorkerRec* out);
+void worker_apply(void* worker, const WorkerRec& r);
+
 }  // namespace idroid::threads

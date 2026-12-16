@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "commpage.h"
+#include "swap_record.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
@@ -2444,4 +2445,75 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     default: return false;
   }
 }
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// The loopback datagram peers kept by local port, and which control sockets answer nothing.
+// NECP descriptors and network-statistics control sockets (mapped state, peers served
+// here) rule a swap out for now.
+namespace {
+bool net_save(swaprec::Writer& w, char* why, size_t why_len) {
+  w.begin(swaprec::tag("NETS"));
+  uint64_t inert[kInertBits / 64];
+  for (int i = 0; i < kInertBits / 64; ++i) inert[i] = g_inert_ctl[i].load(std::memory_order_relaxed);
+  w.put(inert);
+  uint32_t n = 0;
+  for (const auto& p : g_lo_peers) n += p.load(std::memory_order_relaxed) != 0;
+  w.put(n);
+  for (uint32_t port = 0; port < 65536; ++port)
+    if (uint16_t peer = g_lo_peers[port].load(std::memory_order_relaxed)) {
+      w.put(static_cast<uint16_t>(port));
+      w.put(peer);
+    }
+  uint64_t ctl, necp;
+  {
+    std::lock_guard<std::mutex> lock(g_ctl_lock);
+    ctl = g_ctl_sockets.size();
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_necp_lock);
+    necp = g_necp.size() + (g_route_source >= 0);
+  }
+  w.put(ctl);
+  w.put(necp);
+  w.end();
+  if (ctl || necp) snprintf(why, why_len, "holds NECP or network-statistics sockets");
+  return !ctl && !necp;
+}
+}  // namespace
+
+swaprec::RoundTrip net_swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"net", false, 0, ""};
+  const size_t at = w.size();
+  const bool clean = net_save(w, t.why, sizeof t.why);
+  t.bytes = w.size() - at;
+  if (!clean) return t;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  for (auto& b : g_inert_ctl) b.store(0, std::memory_order_relaxed);
+  for (auto& p : g_lo_peers)
+    if (p.load(std::memory_order_relaxed)) p.store(0, std::memory_order_relaxed);
+  swaprec::Reader r(first);
+  uint64_t inert[kInertBits / 64];
+  uint32_t n;
+  auto bad = [&] {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  };
+  if (!r.open(swaprec::tag("NETS")) || !r.get(inert) || !r.get(n)) return bad();
+  for (int i = 0; i < kInertBits / 64; ++i) g_inert_ctl[i].store(inert[i], std::memory_order_relaxed);
+  for (uint32_t k = 0; k < n; ++k) {
+    uint16_t port, peer;
+    if (!r.get(port) || !r.get(peer)) return bad();
+    g_lo_peers[port].store(peer, std::memory_order_relaxed);
+  }
+  swaprec::Writer again;
+  char why2[96];
+  net_save(again, why2, sizeof why2);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
+}
+
 }  // namespace idroid::trap

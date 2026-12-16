@@ -11,6 +11,11 @@ struct stat;
 
 namespace idroid::path {
 
+// The calling thread's own working directory (a std::string, empty: the process's), and the
+// process's (kMax bytes), for the swap record.
+void* thread_cwd_slot();
+char* process_cwd_buffer();
+
 inline constexpr size_t kMax = 4096;
 
 // True when a guest path carries Darwin's "/.nofollow/" prefix (XNU CN_NOFOLLOW_ANY).

@@ -52,6 +52,27 @@ class RegionNotes {
       if (n.lo > at && n.lo < *hi) *hi = n.lo;
     }
   }
+  // The swap record: the notes as they are, and put back.
+  struct Snapshot {
+    uint64_t lo_hi[2 * 64];
+    int32_t next;
+    bool used;
+  };
+  void snapshot(Snapshot* s) {
+    Guard g(lock_);
+    for (int i = 0; i < kNotes; ++i) {
+      s->lo_hi[2 * i] = notes_[i].lo;
+      s->lo_hi[2 * i + 1] = notes_[i].hi;
+    }
+    s->next = next_;
+    s->used = used_.load(std::memory_order_relaxed);
+  }
+  void restore(const Snapshot& s) {
+    Guard g(lock_);
+    for (int i = 0; i < kNotes; ++i) notes_[i] = {s.lo_hi[2 * i], s.lo_hi[2 * i + 1]};
+    next_ = s.next;
+    used_.store(s.used, std::memory_order_release);
+  }
   // A new program, or a forked child: the lock may be another thread's, which is not here.
   void reset(bool keep) {
     lock_.clear(std::memory_order_relaxed);

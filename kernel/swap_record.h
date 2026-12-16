@@ -78,12 +78,22 @@ struct RoundTrip {
 namespace idroid {
 namespace kevent { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
 namespace ipc { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace iokit { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace memobj { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace iosurface { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace vm { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace loader { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
 namespace threads { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
-namespace trap { swaprec::RoundTrip bsd_swap_round_trip(swaprec::Writer& w); }
+namespace trap {
+swaprec::RoundTrip bsd_swap_round_trip(swaprec::Writer& w);
+swaprec::RoundTrip net_swap_round_trip(swaprec::Writer& w);
+}  // namespace trap
 // Signal dispositions and pending signals (round trip), and the frozen threads' contexts: those
 // are written, then every thread's registers are scrambled and put back from the record.
 swaprec::RoundTrip signals_swap_round_trip(swaprec::Writer& w);
 swaprec::RoundTrip threads_context_round_trip(swaprec::Writer& w);
+// Each frozen thread's thread_local state and the process's working directory.
+swaprec::RoundTrip thread_locals_round_trip(swaprec::Writer& w);
 
 // Every module's round trip, in order; logs a line for the process. False when one failed.
 bool swap_round_trip_all();
