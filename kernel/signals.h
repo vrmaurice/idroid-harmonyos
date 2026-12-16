@@ -64,7 +64,11 @@ struct ThreadHost {
   uint8_t swap_abort;
   uint8_t swap_rewound;
   uint8_t swap_frozen;
-  uint8_t _swap_pad;
+  uint8_t swap_keep_changes;  // a kevent_id rewound with its change list (a sync wait ended)
+  // A workloop sync wait (NOTE_WL_SYNC_WAIT) that a freeze ended: its knote + 1 and token,
+  // so that the call made again goes on with the same wait (kevent.cpp).
+  int32_t swap_wl_knote;
+  uint32_t swap_wl_token;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -128,6 +132,8 @@ void thaw_threads();
 // In a blocking wait: whether a freeze wants the call ended (the wait then returns as
 // interrupted: MACH_RCV_INTERRUPTED, KERN_ABORTED or EINTR).
 bool swap_abort_requested();
+// The calling thread's block when it is a guest thread (null for ikernel's own threads).
+ThreadHost* guest_thread();
 // The process's drill thread, which answers kDrillSignal (started once per process).
 void start_swap_drill();
 int thread_suspend_port(uint32_t port);

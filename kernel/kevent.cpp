@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "kevent.h"
+#include "swap_record.h"
 #include "census.h"
 
 #include <fcntl.h>
@@ -1302,7 +1303,12 @@ int find_workloop(uint64_t id, bool create) {
 
 
 // EVFILT_WORKLOOP changes. Called with g_lock held; SYNC_WAIT drops it while waiting.
-int apply_workloop(int kq, const Kev& c) {
+// apply_workloop: a sync wait that a freeze ended (signals.h, freeze_threads). The call it
+// came in (kevent_id) is ended and made again from its start, change list and all, as
+// libdispatch itself does after EINTR.
+constexpr int kSwapAborted = -1000;
+
+int apply_workloop(int kq, const Kev& c, bool abortable = false) {
   Kq& q = g_kqs[kq];
   if (log_on(Log::kTrap)) {
     uint64_t cur = 0;
@@ -1408,18 +1414,29 @@ int apply_workloop(int kq, const Kev& c) {
     return 0;
   }
   if (c.fflags & NOTE_WL_SYNC_WAIT) {
-    if (i < 0) {
-      i = free_knote();
-      if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
-      attach_knote(i, kq);
-      g_knotes[i].kev = c;
+    ThreadHost* th = abortable ? guest_thread() : nullptr;
+    uint32_t token;
+    if (th && th->swap_wl_knote) {
+      // Made again after a freeze ended this wait: the same wait goes on, unless its knote
+      // was woken and dropped meanwhile (that wake is not to be waited for twice).
+      const int was = th->swap_wl_knote - 1;
+      token = th->swap_wl_token;
+      th->swap_wl_knote = 0;
+      if (i != was || !g_knotes[was].used || g_knotes[was].wait_token != token) return 0;
+    } else {
+      if (i < 0) {
+        i = free_knote();
+        if (i < 0) return d::ENOMEM_;
+        g_knotes[i] = {};
+        attach_knote(i, kq);
+        g_knotes[i].kev = c;
+      }
+      // The waker deletes the knote (EV_DELETE) and the slot may go to a new knote before
+      // this thread runs again: the token tells this wait's knote from a later tenant.
+      static uint32_t next_token = 0;
+      token = ++next_token ? next_token : ++next_token;
+      g_knotes[i].wait_token = token;
     }
-    // The waker deletes the knote (EV_DELETE) and the slot may go to a new knote before
-    // this thread runs again: the token tells this wait's knote from a later tenant.
-    static uint32_t next_token = 0;
-    uint32_t token = ++next_token ? next_token : ++next_token;
-    g_knotes[i].wait_token = token;
     auto mine = [&] { return g_knotes[i].used && g_knotes[i].wait_token == token; };
     if (mine() && !g_knotes[i].wl_woken) {
       ++g_wl_waiters[i];
@@ -1428,6 +1445,13 @@ int apply_workloop(int kq, const Kev& c) {
         temp_unlock();
         futex_call(&g_wl_seq[i], FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
         g_lock.lock();
+        if (th && swap_abort_requested() && mine() && !g_knotes[i].wl_woken) {
+          --g_wl_waiters[i];
+          th->swap_wl_knote = i + 1;
+          th->swap_wl_token = token;
+          th->swap_keep_changes = 1;
+          return kSwapAborted;
+        }
       }
       --g_wl_waiters[i];
     }
@@ -1801,7 +1825,8 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     if (wkq < 0) return trap::Sys::fail(d::ENOMEM_);
     for (int i = 0; i < nchanges; ++i) {
       Kev ch = load(a[1] + static_cast<uint64_t>(i) * 72, 374);
-      int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(wkq, ch) : apply(wkq, ch);
+      int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(wkq, ch, true) : apply(wkq, ch);
+      if (err == kSwapAborted) return trap::Sys::fail(d::EINTR_);  // trap.cpp rewinds the call
       if (err) {
         // As kevent: an error goes into the event list when there is room.
         if (out < nevents) {
@@ -2019,4 +2044,180 @@ void census(Census& c) {
   c.add("kn_other", other);
   c.add("wl_sync_waits", sync_waits);
 }
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// Every kqueue and knote of the process, at the slots they have: the slots are the cookies
+// of the host epoll's registrations and of the arena's port hooks, which then stay valid.
+// What follows from them (the workloop hash, the timer list) is rebuilt, not written.
+namespace {
+
+struct KqRec {
+  int32_t index;
+  bool workq, servicing, requested, held;
+  int32_t fd;
+  uint16_t knote_head;
+  uint64_t wl_id;
+  uint32_t servicer, owner, waiters;
+  int32_t wl_qos;
+};
+
+void swap_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("KEVT"));
+  w.put(g_knote_end);
+  w.put(g_kq_end);
+  w.put(g_workq_kq);
+  w.put(g_free_knote_hint);
+  w.put(g_threads_started);
+  w.put(g_next_socket);
+  w.put(g_nwaiting);
+  w.put(g_waiting, sizeof(WaitingSocket) * static_cast<size_t>(g_nwaiting));
+  w.put(g_sock_connecting);
+  uint64_t tracked[kSockBits / 64];
+  for (int k = 0; k < kSockBits / 64; ++k) tracked[k] = g_ever_tracked_fd[k].load(std::memory_order_relaxed);
+  w.put(tracked);
+  w.put(g_ntimer_knotes);
+  int32_t nknotes = 0;
+  for (int k = 0; k < g_knote_end; ++k) nknotes += g_knotes[k].used;
+  w.put(nknotes);
+  for (int32_t k = 0; k < g_knote_end; ++k) {
+    if (!g_knotes[k].used) continue;
+    w.put(k);
+    w.put(g_knotes[k]);
+    w.put(g_wl_waiters[k]);
+  }
+  int32_t nkqs = 0;
+  for (int k = 0; k < g_kq_end; ++k) nkqs += g_kqs[k].used;
+  w.put(nkqs);
+  for (int32_t k = 0; k < g_kq_end; ++k) {
+    const Kq& q = g_kqs[k];
+    if (!q.used) continue;
+    KqRec r{};
+    r.index = k;
+    r.workq = q.workq;
+    r.servicing = q.servicing;
+    r.requested = q.requested;
+    r.held = q.held;
+    r.fd = q.fd;
+    r.knote_head = q.knote_head;
+    r.wl_id = q.wl_id;
+    r.servicer = q.servicer;
+    r.owner = q.owner;
+    r.waiters = q.waiters.load(std::memory_order_relaxed);
+    r.wl_qos = q.wl_qos;
+    w.put(r);
+  }
+  w.end();
+}
+
+// Forgets every kqueue and knote, keeping their descriptors and epoll registrations (in place
+// they stay the process's; a new process gets them handed over).
+void swap_tear_down() {
+  for (int k = 0; k < g_knote_end; ++k) {
+    g_knotes[k] = {};
+    g_wl_waiters[k] = 0;
+  }
+  for (int k = 0; k < g_kq_end; ++k) {
+    Kq& q = g_kqs[k];
+    q.used = q.workq = q.servicing = q.requested = q.held = false;
+    q.fd = -1;
+    q.knote_head = 0;
+    q.wl_id = 0;
+    q.servicer = q.owner = 0;
+    q.waiters.store(0, std::memory_order_relaxed);
+    q.wl_qos = 0;
+  }
+  for (auto& v : g_wl_hash) v = 0;
+  g_wl_tombstones = 0;
+  g_knote_end = g_kq_end = 0;
+  g_workq_kq = -1;
+  g_free_knote_hint = 0;
+  g_nwaiting = 0;
+  memset(g_sock_connecting, 0, sizeof g_sock_connecting);
+  for (auto& t : g_ever_tracked_fd) t.store(0, std::memory_order_relaxed);
+  g_ntimer_knotes = 0;
+}
+
+bool swap_restore(swaprec::Reader& r, char* why, size_t why_len) {
+  auto fail = [&](const char* what) {
+    snprintf(why, why_len, "%s", what);
+    return false;
+  };
+  if (!r.open(swaprec::tag("KEVT"))) return fail("no section");
+  int knote_end, kq_end, ntimers;
+  bool ok = r.get(knote_end) && r.get(kq_end) && r.get(g_workq_kq) && r.get(g_free_knote_hint) &&
+            r.get(g_threads_started) && r.get(g_next_socket) && r.get(g_nwaiting);
+  if (!ok || g_nwaiting < 0 || g_nwaiting > kMaxKnotes || knote_end > kMaxKnotes || kq_end > kMaxKqs)
+    return fail("header");
+  uint64_t tracked[kSockBits / 64];
+  if (!r.get(g_waiting, sizeof(WaitingSocket) * static_cast<size_t>(g_nwaiting)) || !r.get(g_sock_connecting) ||
+      !r.get(tracked) || !r.get(ntimers))
+    return fail("sockets");
+  for (int k = 0; k < kSockBits / 64; ++k) g_ever_tracked_fd[k].store(tracked[k], std::memory_order_relaxed);
+  sync_waiting_count();
+  int32_t nknotes;
+  if (!r.get(nknotes)) return fail("knote count");
+  for (int32_t n = 0; n < nknotes; ++n) {
+    int32_t k;
+    if (!r.get(k) || k < 0 || k >= knote_end || !r.get(g_knotes[k]) || !r.get(g_wl_waiters[k])) return fail("knote");
+  }
+  g_knote_end = knote_end;
+  int32_t nkqs;
+  if (!r.get(nkqs)) return fail("kq count");
+  for (int32_t n = 0; n < nkqs; ++n) {
+    KqRec q;
+    if (!r.get(q) || q.index < 0 || q.index >= kq_end) return fail("kq");
+    Kq& d = g_kqs[q.index];
+    d.used = true;
+    d.workq = q.workq;
+    d.servicing = q.servicing;
+    d.requested = q.requested;
+    d.held = q.held;
+    d.fd = q.fd;
+    d.knote_head = q.knote_head;
+    d.wl_id = q.wl_id;
+    d.servicer = q.servicer;
+    d.owner = q.owner;
+    d.waiters.store(q.waiters, std::memory_order_relaxed);
+    d.wl_qos = q.wl_qos;
+  }
+  g_kq_end = kq_end;
+  wl_hash_rebuild();
+  // The timer list, each timer at the place its knote says.
+  int listed = 0;
+  for (int k = 0; k < g_knote_end; ++k) {
+    const Knote& kn = g_knotes[k];
+    if (!kn.used || kn.timer_pos < 0) continue;
+    if (kn.timer_pos >= ntimers) return fail("timer place");
+    g_timer_knotes[kn.timer_pos] = static_cast<int16_t>(k);
+    ++listed;
+  }
+  if (listed != ntimers) return fail("timer count");
+  g_ntimer_knotes = ntimers;
+  g_timer_seq.fetch_add(1, std::memory_order_release);  // the timer thread looks again
+  futex_call(&g_timer_seq, FUTEX_WAKE_PRIVATE, 1);
+  return true;
+}
+
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"kevent", false, 0, ""};
+  KevHold h;
+  const size_t at = w.size();
+  swap_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  swap_tear_down();
+  swaprec::Reader r(first);
+  if (!swap_restore(r, t.why, sizeof t.why)) return t;
+  swaprec::Writer again;
+  swap_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
+}
+
 }  // namespace idroid::kevent

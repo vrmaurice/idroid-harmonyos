@@ -1,6 +1,6 @@
 # Process swapping: a plan
 
-*Draft, 2026-12-16. Phases 0 and 1 are done (results below); phases 2–5 are not started.*
+*Draft, 2026-12-16. Phases 0 and 1 are done and phase 2 is under way (results below); phases 3–5 are not started.*
 
 ## Why
 
@@ -233,6 +233,39 @@ and the rewinds are in `kernel/trap.cpp`.
 
   Swapping after 30 s idle would mean a swap-in every few seconds system-wide. Today it is ~40
   full daemon restarts a minute.
+
+## Phase 2 progress (2026-12-16, VDE-AL10)
+
+The swap record (`kernel/swap_record.h`) is a list of tagged sections, one per module. Each
+module has a round trip, run by every drill while the process is frozen: under the module's
+own lock it writes its section, tears down what the section covers, rebuilds it from the
+section and writes it again, and the two must match.
+
+| Section | Covers | In place |
+| --- | --- | --- |
+| `THRD` | each frozen thread: GPRs, sp, pc, pstate, q0–q31, fpsr, fpcr, tsd, ports, signal mask, altstack, restart and sync-wait state | registers scrambled, then restored from the record |
+| `SIGS` | guest dispositions, pending signals, reaping flags | dispositions torn down and rebuilt |
+| `WORK` | bsdthread_register's registration, waiting requests, counts | rebuilt |
+| `KEVT` | every kqueue and knote at its slot (the slots are the epoll and port-hook cookies), socket tables; the workloop hash and timer list are rebuilt | torn down and rebuilt |
+| `IPCT` | task slot and armed mk_timer list | rebuilt |
+| `BSDS` | psynch mutex grants, ulock waiter counts, rwlock sequence state | torn down and rebuilt |
+
+Also in this step:
+- **Workloop sync waits** (`kevent_id` `NOTE_WL_SYNC_WAIT`) now freeze. The thread keeps its
+  knote and token, and the call is rewound with its change list (libdispatch re-issues it the
+  same way after EINTR). The same wait resumes, unless the knote was woken and dropped while
+  the thread was frozen.
+- **`psynch_mutexwait`** is rewound.
+
+**Result: 353 of 353 freezes across 10 drills succeeded, all 353 records rebuilt, with no
+crash.** That includes chronod (a sync wait) and SpringBoard: a 180 KB record covering 47
+threads with registers and a 130 KB kevent section. Records run from 6 KB to 180 KB, with a
+median of 13 KB.
+
+Still to write: IOKit connections and iterators, memory-entry and IOSurface mappings, socket
+and NECP tables (`bsd_net.cpp`), cwd and per-thread identity (`path.cpp`, `t_cred`), the VM
+bitmap and shared-cache layout, image and codesign state. For phase 3, every epoll
+registration must also be made again in the new process, from the knotes' `edge_*` fields.
 
 ## Risks
 

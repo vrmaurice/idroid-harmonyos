@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "threads.h"
+#include "swap_record.h"
 
 #include <linux/futex.h>
 #include <pthread.h>
@@ -507,6 +508,64 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
       ILOG(kMissing, "workq_kernreturn op %#x", op);
       return trap::Sys::fail(darwin::ENOTSUP_);
   }
+}
+
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// The workqueue: bsdthread_register's registration, and requests waiting for a thread.
+// Workers are not written: an idle one has nothing to keep (a new process starts threads for
+// requests as they come), and a busy one is a frozen thread with its own registers.
+namespace {
+struct WqHead {
+  Registration reg;
+  int32_t npending, constrained, nworkers, idle;
+  bool kevent_requested[2], manager_busy;
+};
+void wq_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("WORK"));
+  WqHead h{};
+  h.reg = g_reg;
+  h.npending = g_npending;
+  h.constrained = g_constrained;
+  h.nworkers = g_nworkers;
+  for (Worker* i = g_idle; i; i = i->next_idle) ++h.idle;
+  h.kevent_requested[0] = g_kevent_requested[0].load();
+  h.kevent_requested[1] = g_kevent_requested[1].load();
+  h.manager_busy = g_manager_busy.load();
+  w.put(h);
+  w.put(g_pending, sizeof(Request) * static_cast<size_t>(g_npending));
+  w.end();
+}
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"workq", false, 0, ""};
+  Hold hold(g_wq_lock);
+  const size_t at = w.size();
+  wq_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  // Tear down what a new process would get from the record alone, and rebuild it.
+  g_reg = {};
+  for (int i = 0; i < g_npending; ++i) g_pending[i] = {};
+  g_npending = 0;
+  swaprec::Reader r(first);
+  WqHead h;
+  if (!r.open(swaprec::tag("WORK")) || !r.get(h) || h.npending < 0 || h.npending > kMaxPending ||
+      !r.get(g_pending, sizeof(Request) * static_cast<size_t>(h.npending))) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  g_reg = h.reg;
+  g_npending = h.npending;
+  swaprec::Writer again;
+  wq_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
 }
 
 }  // namespace idroid::threads

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#include "swap_record.h"
 #include "census.h"
 
 #include <asm/sigcontext.h>
@@ -610,6 +611,7 @@ void* drill_main(void*) {
     }
     seen = v;
     const FreezeResult r = freeze_threads(500LL * 1000 * 1000);
+    if (r.ok) swap_round_trip_all();
     if (r.ok) {
       logf("ikernel: swap drill: pid %d (%s): froze %d threads in %lld ms (%d rewound, %d idle, %d in guest code or "
            "returned), holding 2 s",
@@ -629,6 +631,8 @@ void* drill_main(void*) {
 }
 
 }  // namespace
+
+ThreadHost* guest_thread() { return g_tls_th; }
 
 bool swap_abort_requested() {
   ThreadHost* th = g_tls_th;
@@ -719,6 +723,236 @@ void start_swap_drill() {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   if (create_host_thread(&t, &attr, drill_main, nullptr) != 0) logf("ikernel: swap drill: no thread");
   pthread_attr_destroy(&attr);
+}
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+
+namespace {
+
+// The guest's signal dispositions and the signals pending for it, process-wide.
+void sig_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("SIGS"));
+  w.put(g_guest_actions);
+  w.put(g_pending_siginfo);
+  w.put(g_pending_sender_pid);
+  w.put(__atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE));
+  w.put(__atomic_load_n(&g_need_reap_children, __ATOMIC_ACQUIRE));
+  w.put(g_sigchld_autoreap.load());
+  w.put(g_sigchld_caught.load());
+  w.end();
+}
+
+// A frozen thread: its ThreadHost state and the guest registers it stands with, FP/SIMD too
+// (from the signal frame, or from the fast-svc frame for a call that came that way).
+struct ThreadRec {
+  int32_t host_tid;
+  uint32_t thread_port, reply_port;
+  uint64_t thread_port_key, tsd;
+  uint32_t guest_sigmask, pending_sigs, sigsuspend_restore_mask, sigsuspend_temp_mask;
+  uint8_t has_sigsuspend_restore, on_altstack, can_restart, swap_keep_changes, fast, has_fp;
+  int32_t altstack_flags, swap_wl_knote;
+  uint32_t swap_wl_token;
+  uint64_t altstack_sp, altstack_size, restart_pc, restart_x0, restart_x16, restart_pstate;
+  uint64_t regs[31], sp, pc, pstate;
+  __uint128_t q[32];
+  uint32_t fpsr, fpcr;
+};
+
+bool frozen_standing(const ThreadHost* th) { return th->swap_frozen && load(&th->stopped) && th->stopped_uc; }
+
+void thread_record(ThreadHost* th, ThreadRec* r) {
+  memset(r, 0, sizeof *r);
+  ucontext_t* uc = th->stopped_uc;
+  const auto& m = uc->uc_mcontext;
+  r->host_tid = th->host_tid;
+  r->thread_port = th->thread_port;
+  r->reply_port = th->reply_port;
+  r->thread_port_key = th->thread_port_key;
+  r->tsd = th->tsd;
+  r->guest_sigmask = th->guest_sigmask;
+  r->pending_sigs = th->pending_sigs;
+  r->sigsuspend_restore_mask = th->sigsuspend_restore_mask;
+  r->sigsuspend_temp_mask = th->sigsuspend_temp_mask;
+  r->has_sigsuspend_restore = th->has_sigsuspend_restore;
+  r->on_altstack = th->on_altstack;
+  r->can_restart = th->can_restart;
+  r->swap_keep_changes = th->swap_keep_changes;
+  r->altstack_flags = th->altstack_flags;
+  r->swap_wl_knote = th->swap_wl_knote;
+  r->swap_wl_token = th->swap_wl_token;
+  r->altstack_sp = th->altstack_sp;
+  r->altstack_size = th->altstack_size;
+  r->restart_pc = th->restart_pc;
+  r->restart_x0 = th->restart_x0;
+  r->restart_x16 = th->restart_x16;
+  r->restart_pstate = th->restart_pstate;
+  memcpy(r->regs, m.regs, sizeof r->regs);
+  r->sp = m.sp;
+  r->pc = m.pc;
+  r->pstate = m.pstate;
+  r->fast = uc == &th->fast_uc;
+  if (r->fast) {
+    memcpy(r->q, th->fast_q, sizeof r->q);
+    r->fpsr = th->fast_fpsr;
+    r->fpcr = th->fast_fpcr;
+    r->has_fp = 1;
+  } else if (fpsimd_context* fp = find_fpsimd(uc->uc_mcontext)) {
+    memcpy(r->q, fp->vregs, sizeof r->q);
+    r->fpsr = fp->fpsr;
+    r->fpcr = fp->fpcr;
+    r->has_fp = 1;
+  }
+}
+
+// Puts a record back into a frozen thread (in place: the same thread; a new process will put it
+// into a thread it starts for it).
+void thread_apply(ThreadHost* th, const ThreadRec& r) {
+  ucontext_t* uc = th->stopped_uc;
+  auto& m = uc->uc_mcontext;
+  th->thread_port = r.thread_port;
+  th->reply_port = r.reply_port;
+  th->thread_port_key = r.thread_port_key;
+  th->tsd = r.tsd;
+  th->guest_sigmask = r.guest_sigmask;
+  th->pending_sigs = r.pending_sigs;
+  th->sigsuspend_restore_mask = r.sigsuspend_restore_mask;
+  th->sigsuspend_temp_mask = r.sigsuspend_temp_mask;
+  th->has_sigsuspend_restore = r.has_sigsuspend_restore;
+  th->on_altstack = r.on_altstack;
+  th->can_restart = r.can_restart;
+  th->swap_keep_changes = r.swap_keep_changes;
+  th->altstack_flags = r.altstack_flags;
+  th->swap_wl_knote = r.swap_wl_knote;
+  th->swap_wl_token = r.swap_wl_token;
+  th->altstack_sp = r.altstack_sp;
+  th->altstack_size = r.altstack_size;
+  th->restart_pc = r.restart_pc;
+  th->restart_x0 = r.restart_x0;
+  th->restart_x16 = r.restart_x16;
+  th->restart_pstate = r.restart_pstate;
+  memcpy(m.regs, r.regs, sizeof r.regs);
+  m.sp = r.sp;
+  m.pc = r.pc;
+  m.pstate = r.pstate;
+  if (r.fast) {
+    memcpy(th->fast_q, r.q, sizeof r.q);
+    th->fast_fpsr = r.fpsr;
+    th->fast_fpcr = r.fpcr;
+  } else if (fpsimd_context* fp = find_fpsimd(m)) {
+    memcpy(fp->vregs, r.q, sizeof r.q);
+    fp->fpsr = r.fpsr;
+    fp->fpcr = r.fpcr;
+  }
+}
+
+void scramble(ThreadHost* th) {
+  ucontext_t* uc = th->stopped_uc;
+  auto& m = uc->uc_mcontext;
+  for (int i = 0; i < 31; ++i) m.regs[i] = 0xdead000000000000ull | static_cast<uint64_t>(i);
+  m.sp = m.pc = 0xdead0000000000ffull;
+  th->tsd = 0;
+  th->thread_port = th->reply_port = 0;
+  th->guest_sigmask = 0;
+  if (uc == &th->fast_uc) {
+    memset(th->fast_q, 0xa5, sizeof th->fast_q);
+  } else if (fpsimd_context* fp = find_fpsimd(m)) {
+    memset(fp->vregs, 0xa5, sizeof fp->vregs);
+  }
+}
+
+void contexts_save(swaprec::Writer& w, int* dormant_out) {
+  w.begin(swaprec::tag("THRD"));
+  int32_t n = 0, dormant_n = 0;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th || !th->swap_frozen) continue;
+    if (frozen_standing(th)) ++n;
+    else ++dormant_n;
+  }
+  w.put(n);
+  w.put(dormant_n);
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th || !frozen_standing(th)) continue;
+    ThreadRec r;
+    thread_record(th, &r);
+    w.put(r);
+  }
+  w.end();
+  if (dormant_out) *dormant_out = dormant_n;
+}
+
+}  // namespace
+
+swaprec::RoundTrip signals_swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"signals", false, 0, ""};
+  SigActHold hold;
+  const size_t at = w.size();
+  sig_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  // Dispositions only: pending signals and the reaping flags are read by every thread at
+  // every call's end, so in place they are compared, not torn down.
+  memset(g_guest_actions, 0, sizeof g_guest_actions);
+  swaprec::Reader r(first);
+  if (!r.open(swaprec::tag("SIGS")) || !r.get(g_guest_actions)) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  swaprec::Writer again;
+  sig_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
+}
+
+swaprec::RoundTrip threads_context_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"threads", false, 0, ""};
+  const size_t at = w.size();
+  contexts_save(w, nullptr);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  swaprec::Reader r(first);
+  int32_t n, dormant_n;
+  if (!r.open(swaprec::tag("THRD")) || !r.get(n) || !r.get(dormant_n)) {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  int missing_fp = 0;
+  for (int32_t k = 0; k < n; ++k) {
+    ThreadRec rec;
+    if (!r.get(rec)) {
+      snprintf(t.why, sizeof t.why, "thread %d unreadable", k);
+      return t;
+    }
+    ThreadHost* th = nullptr;
+    for (auto& slot : g_live) {
+      ThreadHost* c = slot.load(std::memory_order_acquire);
+      if (c && c->host_tid == rec.host_tid && frozen_standing(c)) th = c;
+    }
+    if (!th) {
+      snprintf(t.why, sizeof t.why, "thread %d gone", rec.host_tid);
+      return t;
+    }
+    missing_fp += !rec.has_fp;
+    scramble(th);
+    thread_apply(th, rec);
+  }
+  swaprec::Writer again;
+  contexts_save(again, nullptr);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  if (missing_fp) {
+    snprintf(t.why, sizeof t.why, "%d threads without FP state", missing_fp);
+    return t;
+  }
+  t.ok = true;
+  return t;
 }
 
 int thread_resume_port(uint32_t port) {
@@ -1005,7 +1239,10 @@ ThreadHost* thread_prepare() {
   auto* th = reinterpret_cast<ThreadHost*>(base);
   memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
-  th->swap_abort = th->swap_rewound = th->swap_frozen = 0;  // a retired block keeps old values
+  // A retired block keeps old values.
+  th->swap_abort = th->swap_rewound = th->swap_frozen = th->swap_keep_changes = 0;
+  th->swap_wl_knote = 0;
+  th->swap_wl_token = 0;
   th->magic = ThreadHost::kMagic;
   uint64_t x18;
   asm volatile("mov %0, x18" : "=r"(x18));

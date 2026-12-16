@@ -103,9 +103,13 @@ static bool rewind_bsd(Ctx& c, int n, bool indirect) {
     case gen::B_wait4: case gen::B_wait4_nocancel:
     case gen::B_ulock_wait: case gen::B_ulock_wait2:
     case gen::B_sigsuspend: case gen::B_sigsuspend_nocancel:  // dispatch_main's main thread
+    case gen::B_psynch_mutexwait:  // waits for a grant and takes nothing until it has one
       break;
     case gen::B_kevent: case gen::B_kevent64: case gen::B_kevent_qos: case gen::B_kevent_id:
-      x[arg + 2] = 0;  // nchanges: applied already
+      // nchanges: applied already, unless a workloop sync wait among them was ended: then the
+      // whole list is made again (kevent.cpp), as libdispatch does after EINTR.
+      if (c.th->swap_keep_changes) c.th->swap_keep_changes = 0;
+      else x[arg + 2] = 0;
       break;
     default:
       return false;

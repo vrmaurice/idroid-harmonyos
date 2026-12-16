@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "bsd_aio.h"
+#include "swap_record.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
@@ -1135,6 +1136,7 @@ Sys psynch_mutexwait(uint64_t m) {
       continue;
     }
     syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+    if (swap_abort_requested()) return Sys::fail(d::EINTR_);  // a freeze: trap.cpp rewinds it
   }
 }
 
@@ -2384,6 +2386,136 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::fail(d::ENOSYS_);
     }
   }
+}
+
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// The psynch and ulock tables: grants handed to a mutex before its waiter came, the waiters
+// counted per unfair lock, and each rwlock's sequence state. A freeze leaves no thread waiting
+// in them (a mutex wait is rewound; an rwlock wait keeps the freeze from completing), so
+// no waiter is written, and one found makes the round trip fail.
+namespace {
+struct RwRec {
+  int32_t index;
+  uint64_t addr;
+  bool init_cleared, overlap_guard;
+  uint32_t next_seq, last_seq, last_unlock_seq, prepost_count, prepost_lseq, prepost_sseq;
+  int64_t used_at;
+};
+bool bsd_save(swaprec::Writer& w, char* why, size_t why_len) {
+  w.begin(swaprec::tag("BSDS"));
+  int32_t n = 0;
+  for (const auto& g : g_mutex_grants) n += g.addr.load() != 0;
+  w.put(n);
+  for (int32_t k = 0; k < kMutexSlots; ++k) {
+    const uint64_t a = g_mutex_grants[k].addr.load();
+    if (!a) continue;
+    w.put(k);
+    w.put(a);
+    w.put(g_mutex_grants[k].grants.load());
+  }
+  n = 0;
+  for (const auto& u : g_ulock_waiters) n += u.addr != 0;
+  w.put(n);
+  for (int32_t k = 0; k < kUlockSlots; ++k)
+    if (g_ulock_waiters[k].addr) {
+      w.put(k);
+      w.put(g_ulock_waiters[k]);
+    }
+  bool waiters = false;
+  n = 0;
+  for (const auto& q : g_rw_queues) n += q.addr != 0;
+  w.put(n);
+  for (int32_t k = 0; k < kRwQueues; ++k) {
+    const RwQueue& q = g_rw_queues[k];
+    if (!q.addr) continue;
+    waiters = waiters || q.first[0] || q.first[1] || q.count[0] || q.count[1];
+    RwRec r{};
+    r.index = k;
+    r.addr = q.addr;
+    r.init_cleared = q.init_cleared;
+    r.overlap_guard = q.overlap_guard;
+    r.next_seq = q.next_seq;
+    r.last_seq = q.last_seq;
+    r.last_unlock_seq = q.last_unlock_seq;
+    r.prepost_count = q.prepost_count;
+    r.prepost_lseq = q.prepost_lseq;
+    r.prepost_sseq = q.prepost_sseq;
+    r.used_at = q.used_at;
+    w.put(r);
+  }
+  w.end();
+  if (waiters) snprintf(why, why_len, "a thread waits on an rwlock");
+  return !waiters;
+}
+}  // namespace
+
+swaprec::RoundTrip bsd_swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"psynch", false, 0, ""};
+  ulock_waiters_lock();
+  rw_table_lock();
+  struct Unlock {
+    ~Unlock() {
+      rw_table_unlock();
+      g_ulock_waiters_lock.store(0, std::memory_order_release);
+    }
+  } unlock;
+  const size_t at = w.size();
+  const bool clean = bsd_save(w, t.why, sizeof t.why);
+  t.bytes = w.size() - at;
+  if (!clean) return t;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  for (auto& g : g_mutex_grants) {
+    g.addr.store(0);
+    g.grants.store(0);
+  }
+  for (auto& u : g_ulock_waiters) u = {0, 0};
+  for (auto& q : g_rw_queues) q = RwQueue{};
+  swaprec::Reader r(first);
+  auto bad = [&] {
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  };
+  int32_t n;
+  if (!r.open(swaprec::tag("BSDS")) || !r.get(n)) return bad();
+  for (int32_t i = 0; i < n; ++i) {
+    int32_t k;
+    uint64_t a;
+    uint32_t grants;
+    if (!r.get(k) || !r.get(a) || !r.get(grants) || k < 0 || k >= kMutexSlots) return bad();
+    g_mutex_grants[k].addr.store(a);
+    g_mutex_grants[k].grants.store(grants);
+  }
+  if (!r.get(n)) return bad();
+  for (int32_t i = 0; i < n; ++i) {
+    int32_t k;
+    if (!r.get(k) || k < 0 || k >= kUlockSlots || !r.get(g_ulock_waiters[k])) return bad();
+  }
+  if (!r.get(n)) return bad();
+  for (int32_t i = 0; i < n; ++i) {
+    RwRec q;
+    if (!r.get(q) || q.index < 0 || q.index >= kRwQueues) return bad();
+    RwQueue& d = g_rw_queues[q.index];
+    d.addr = q.addr;
+    d.init_cleared = q.init_cleared;
+    d.overlap_guard = q.overlap_guard;
+    d.next_seq = q.next_seq;
+    d.last_seq = q.last_seq;
+    d.last_unlock_seq = q.last_unlock_seq;
+    d.prepost_count = q.prepost_count;
+    d.prepost_lseq = q.prepost_lseq;
+    d.prepost_sseq = q.prepost_sseq;
+    d.used_at = q.used_at;
+  }
+  swaprec::Writer again;
+  char why2[96];
+  bsd_save(again, why2, sizeof why2);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
 }
 
 }  // namespace idroid::trap

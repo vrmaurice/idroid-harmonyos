@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The swap record (docs/process-swapping-plan.md, phase 2): what a process keeps in its own
+// memory rather than in the arena, written while all its threads stand still (signals.h,
+// freeze_threads). A swap writes it before the process ends and the new process reads it
+// back (phase 3). In place, each module's round trip writes its section, tears down what it
+// wrote, rebuilds it from the section and writes it again: the two must agree, and the
+// process must go on working, or the section leaves something out.
+//
+// Sections are a tag, a length and bytes; a module's section is its own to lay out. Both
+// ends run the same ikernel, so structures go in as they are in memory.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+#include <vector>
+
+namespace idroid::swaprec {
+
+constexpr uint32_t tag(const char (&s)[5]) {
+  return static_cast<uint32_t>(s[0]) | static_cast<uint32_t>(s[1]) << 8 | static_cast<uint32_t>(s[2]) << 16 |
+         static_cast<uint32_t>(s[3]) << 24;
+}
+
+class Writer {
+ public:
+  void begin(uint32_t tag);
+  void end();
+  void put(const void* p, size_t n);
+  template <class T>
+  void put(const T& v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    put(&v, sizeof v);
+  }
+  const std::vector<uint8_t>& bytes() const { return buf_; }
+  size_t size() const { return buf_.size(); }
+
+ private:
+  std::vector<uint8_t> buf_;
+  size_t open_ = SIZE_MAX;  // where the open section's length goes
+};
+
+class Reader {
+ public:
+  Reader(const uint8_t* p, size_t n) : p_(p), n_(n) {}
+  explicit Reader(const std::vector<uint8_t>& b) : Reader(b.data(), b.size()) {}
+  // Goes to the section `tag` (the first one); false when there is none.
+  bool open(uint32_t tag);
+  bool get(void* p, size_t n);
+  template <class T>
+  bool get(T& v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    return get(&v, sizeof v);
+  }
+  size_t left() const { return end_ - at_; }
+
+ private:
+  const uint8_t* p_;
+  size_t n_;
+  size_t at_ = 0, end_ = 0;
+};
+
+// A module's round trip: under its own lock, writes its section to `w`, tears down, rebuilds
+// from that section and compares a second writing with the first. False when they differ
+// (`why` says where).
+struct RoundTrip {
+  const char* name;
+  bool ok;
+  size_t bytes;
+  char why[96];
+};
+
+}  // namespace idroid::swaprec
+
+namespace idroid {
+namespace kevent { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace ipc { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace threads { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
+namespace trap { swaprec::RoundTrip bsd_swap_round_trip(swaprec::Writer& w); }
+// Signal dispositions and pending signals (round trip), and the frozen threads' contexts: those
+// are written, then every thread's registers are scrambled and put back from the record.
+swaprec::RoundTrip signals_swap_round_trip(swaprec::Writer& w);
+swaprec::RoundTrip threads_context_round_trip(swaprec::Writer& w);
+
+// Every module's round trip, in order; logs a line for the process. False when one failed.
+bool swap_round_trip_all();
+}  // namespace idroid

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#include "swap_record.h"
 #include "census.h"
 #include "ipc.h"
 
@@ -3049,4 +3050,48 @@ void census(Census& c) {
   c.add("quiet_10s", tk.gaps_10s);
   c.add("quiet_30s", tk.gaps_30s);
 }
+
+// ---- the swap record (swap_record.h) --------------------------------------------------------
+// The process's task slot and its list of armed mk_timer ports (the timers themselves, their
+// deadlines and queues, are in the arena).
+namespace {
+void ipc_save(swaprec::Writer& w) {
+  w.begin(swaprec::tag("IPCT"));
+  w.put(g_task);
+  w.put(g_ntimers);
+  w.put(g_timers_all);
+  w.put(g_timers, sizeof(uint32_t) * (g_ntimers < kTimerList ? g_ntimers : kTimerList));
+  w.end();
+}
+}  // namespace
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"ipc", false, 0, ""};
+  IpcHold h;
+  const size_t at = w.size();
+  ipc_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  const int task = g_task;
+  memset(g_timers, 0, sizeof g_timers);
+  g_ntimers = 0;
+  g_timers_all = false;
+  swaprec::Reader r(first);
+  int rtask;
+  if (!r.open(swaprec::tag("IPCT")) || !r.get(rtask) || !r.get(g_ntimers) || !r.get(g_timers_all) ||
+      !r.get(g_timers, sizeof(uint32_t) * (g_ntimers < kTimerList ? g_ntimers : kTimerList)) || rtask != task) {
+    g_timers_all = true;  // the timer thread then walks the port table: nothing is lost
+    snprintf(t.why, sizeof t.why, "unreadable");
+    return t;
+  }
+  swaprec::Writer again;
+  ipc_save(again);
+  if (again.bytes() != first) {
+    snprintf(t.why, sizeof t.why, "differs after rebuilding");
+    return t;
+  }
+  t.ok = true;
+  return t;
+}
+
 }  // namespace idroid::ipc
