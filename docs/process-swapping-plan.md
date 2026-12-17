@@ -310,6 +310,69 @@ Still to do in phase 3: start the battery and Wi-Fi watcher threads again, make 
 registration again from the knotes' `edge_*` fields, and reinstall the host sigactions from
 the `SIGS` table.
 
+## Phase 3 design (2026-12-17)
+
+What the code map settled:
+- **Who swaps.** Only processes whose guest parent is launchd. Their host process is a child of
+  launchd's process (launchd spawns them, and xpcproxy execs into the same host process), so a
+  restored process forked by launchd's process keeps the same host parent and `waitid` keeps
+  working. Processes the record refuses (`ELIG`, HID, GPU, audio) never swap.
+- **Identity.** Only `Proc.host_pid` changes (set by the restored process, as a spawned child
+  sets its own). `ExecImage.fd` keeps its number, since fds are handed over by number. memobj's
+  collector scans only live host pids, so for now a process with `mem-<id>` mappings is refused.
+- **Transport.** launchd's process makes a `SOCK_SEQPACKET` pair at start-up, at a private
+  number (2000 and up, kept across exec). Every process inherits it. A swapping process sends
+  its fds (up to 253 a message, each tagged with its number), its memory memfds and the record
+  memfd. The swapper thread in launchd's process keeps them per guest pid.
+- **Fds.** All of them are handed over and restored to the same numbers, the epoll fd
+  included. Epoll keys a registration by file and fd number, and launchd's process holding the
+  files keeps them alive, so no registration has to be made again. Its number goes into `STAT`.
+- **Memory**, per region of `/proc/self/maps` in the guest range:
+  - read-only cache: inherited from launchd's process, except pages this process changed
+    (pagemap shows them as private): those are saved and written back;
+  - private file mappings (writable cache segments, images): the file is mapped again and the
+    changed pages are written back;
+  - private anonymous (heaps, stacks): only present or swapped pages, copied into a sparse
+    memfd mapped back `MAP_PRIVATE`;
+  - "mapped twice" memfds: grouped by inode, one new memfd mapped at every address;
+  - commpage: installed again.
+- **Threads.** Standing threads come back from `THRD`. Each new host thread runs
+  `thread_prepare`, sets `TPIDR_EL0`, signals itself, and in the handler replaces the frame with
+  the saved context (GPRs, sp, pc, pstate, q0–q31, fpsr, fpcr). `rt_sigreturn` then restores
+  all of it, including the FP state. A rewound call is made again from its pc. Dormant threads
+  (idle workqueue threads) are not recreated, and the workqueue counts drop by them.
+- **Nothing taken after the snapshot.** A frozen thread counted as idle can still take a
+  message or a work item and write it into guest memory before it parks (seen once in launchd
+  during a snapshot). A swapping process first stops taking messages and work, and the
+  snapshot is checked again (page hashes) just before the exit.
+- **Pages without pagemap.** HarmonyOS refuses reads of `/proc/self/pagemap`. Anonymous memory
+  keeps its pages that are not all zero (where smaps shows nothing swapped out, only among the
+  resident ones, from mincore). A private file mapping with private pages keeps the pages that
+  differ from the file. The read-only cache keeps the pages vm noted as written (as ranges).
+  Shared file mappings (shm_open's and memobj's files) are mapped again by path; memobj's
+  collector must count a swapped process's files as mapped.
+- **Silent exit.** After launchd's process confirms it holds everything, the process marks
+  `Proc.swapped`, holds no arena lock, and calls `exit_group` without `on_exit` or
+  `task_destroy`. launchd's process reaps it quietly: `host_pid = 0`, the Proc stays used and
+  not exited, and its ports keep queueing messages.
+- **Restore.** launchd's swapper thread forks, as `posix_spawn` does. The child runs the same
+  reset hooks, closes launchd's fds, `dup2`s the handed-over fds into place, takes the Proc and
+  task slot, maps the memory, applies the record, starts the helper threads (epoll, timer,
+  port watcher, battery and Wi-Fi watchers, drill), and recreates the threads.
+
+Steps, each tested on the phone (or emulator) before the next:
+1. **Swap-out snapshot:** a frozen process writes its memory and record into memfds and logs
+   their sizes, then thaws. *Done (kernel/swap_out.cpp, run by every drill).* Result on the
+   phone (8 drills): 274 snapshots, 17 refused (IOSurface files in SpringBoard and chronod,
+   anonymous shared memory in Spotlight). No region changed between snapshot and check, and
+   nothing faulted. Daemons save 0.5–6 MB (median about 1.5 MB) in 20–35 memfds, in 70–180 ms.
+   launchd: 13 MB.
+2. **Dry-run restore:** the memfds and fds go to launchd's process, which forks a child that
+   rebuilds everything and checks it (record bytes, page hashes), then exits silently. The
+   original keeps running throughout.
+3. **Real swap:** the original exits silently and the restored process resumes. Test: swap a
+   quiet daemon out and back in on request, then check that it keeps answering.
+
 ## Risks
 
 - **Coverage.** If many idle daemons sit in calls that can't restart (`kevent_id`

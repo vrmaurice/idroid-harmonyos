@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#include "swap_out.h"
 #include <string>
 #include "threads.h"
 #include "path.h"
@@ -614,7 +615,25 @@ void* drill_main(void*) {
     }
     seen = v;
     const FreezeResult r = freeze_threads(500LL * 1000 * 1000);
-    if (r.ok) swap_round_trip_all();
+    if (r.ok && swap_round_trip_all()) {
+      // Phase 3, step 1: the memory a swap would write out, taken and thrown away.
+      const long long m0 = mono_ns();
+      swapout::Image img;
+      char why[160] = "";
+      if (swapout::take(img, why, sizeof why)) {
+        const long long took = mono_ns() - m0;
+        char bad[96] = "";
+        const size_t nbad = swapout::check(img, bad, sizeof bad);
+        logf("ikernel: swap out: pid %d (%s): %zu regions (%zu anon, %zu file, %zu cache, %zu twice, %zu shared, %zu reserved), "
+             "%llu pages (%llu KB) in %zu memfds, table %zu bytes, took %lld ms%s%s",
+             proc::self_pid(), g_exe_path, img.regions, img.anon, img.file, img.cache, img.twice, img.shared, img.reserved,
+             (unsigned long long)img.pages, (unsigned long long)(img.bytes >> 10), img.memfds.size(), img.memr.size(),
+             took / 1000000, nbad ? ", CHANGED meanwhile: " : "", bad);
+        swapout::drop(img);
+      } else {
+        logf("ikernel: swap out: pid %d (%s): refused: %s", proc::self_pid(), g_exe_path, why);
+      }
+    }
     if (r.ok) {
       logf("ikernel: swap drill: pid %d (%s): froze %d threads in %lld ms (%d rewound, %d idle, %d in guest code or "
            "returned), holding 2 s",
@@ -722,7 +741,7 @@ void start_swap_drill() {
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, 64 * 1024);
+  pthread_attr_setstacksize(&attr, 1024 * 1024);  // the swap snapshot runs on it
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   if (create_host_thread(&t, &attr, drill_main, nullptr) != 0) logf("ikernel: swap drill: no thread");
   pthread_attr_destroy(&attr);
@@ -1716,10 +1735,21 @@ constexpr int kFpacSites = 128;
 constexpr uint32_t kFpacRewriteAfter = 8;
 FpacSite g_fpac_sites[kFpacSites];
 
+// Guest memory read without faulting (this runs in the fault handler, and an address taken
+// from a register may be anything): the bytes read, 0 where none is mapped.
+size_t read_guest_some(uint64_t at, void* out, size_t n) {
+  if (!vm::range_in_guest(at, n)) return 0;
+  iovec local{out, n};
+  iovec remote{reinterpret_cast<void*>(at), n};
+  const int saved = errno;
+  const ssize_t got = process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0);
+  errno = saved;
+  return got > 0 ? static_cast<size_t>(got) : 0;
+}
+
 uint32_t code_word(uint64_t at) {
-  if ((at & 3) || !vm::range_in_guest(at, 4)) return 0;
-  uint32_t w;
-  memcpy(&w, reinterpret_cast<const void*>(at), 4);
+  uint32_t w = 0;
+  if ((at & 3) || read_guest_some(at, &w, 4) != 4) return 0;
   return w;
 }
 
@@ -1792,8 +1822,15 @@ void fpac_recovered(const mcontext_t& m, uint64_t target, uint64_t raw_pc) {
   auto find_br = [&](auto& self, uint64_t from, uint64_t len) -> void {
     uint64_t jumps[4];
     int njumps = 0;
+    uint32_t chunk[256];
+    uint64_t chunk_at = 0, chunk_end = 0;
     for (uint64_t at = from; !site && at && at < from + len; at += 4) {
-      const uint32_t w = code_word(at);
+      if (at >= chunk_end) {
+        const size_t got = (at & 3) ? 0 : read_guest_some(at, chunk, std::min<uint64_t>(sizeof chunk, from + len - at));
+        if (got < 4) break;
+        chunk_at = at, chunk_end = at + (got & ~size_t{3});
+      }
+      const uint32_t w = chunk[(at - chunk_at) / 4];
       if (!w) break;
       if ((w & 0xfffffc1fu) == 0xd61f0000u && m.regs[(w >> 5) & 31] == raw_pc) {  // BR Xn
         site = at;

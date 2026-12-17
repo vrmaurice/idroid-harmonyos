@@ -38,6 +38,9 @@ Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 uint64_t g_ro_lo = 0, g_ro_hi = 0;
 std::atomic<bool> g_ro_dirty{false};
+}  // namespace
+void clear_ro_writes();
+namespace {
 
 // Non-mandatory host mappings (such as [vdso]) that reside inside [kGuestLo, g_guest_hi)
 // on some kernels (e.g. HarmonyOS NEXT). Kept out of the guest allocator and never
@@ -359,14 +362,68 @@ void set_ro_cache_ranges(const Range* ranges, int nranges) {
   g_ro_lo = g_nro_ranges ? g_ro_ranges[0].lo : 0;
   g_ro_hi = g_nro_ranges ? g_ro_ranges[g_nro_ranges - 1].hi : 0;
   g_ro_dirty.store(false, std::memory_order_relaxed);
+  clear_ro_writes();
+}
+
+// Which pages of the read-only cache this process wrote (or mapped over), as merged ranges: a
+// swap saves those pages, since a restore starts from the cache launchd's process holds. Kept
+// without allocating, since code is also rewritten from the fault handler.
+constexpr int kMaxRoWrites = 512;
+Range g_ro_writes[kMaxRoWrites];
+int g_nro_writes = 0;
+bool g_ro_writes_lost = false;
+std::atomic_flag g_ro_writes_lock = ATOMIC_FLAG_INIT;
+swaprec::Static s_ro_writes{"ro_cache_writes", g_ro_writes, sizeof g_ro_writes,
+                            [] { return sizeof(Range) * static_cast<size_t>(g_nro_writes); }};
+swaprec::Static s_nro_writes{"ro_cache_write_count", &g_nro_writes, sizeof g_nro_writes};
+swaprec::Static s_ro_writes_lost{"ro_cache_writes_lost", &g_ro_writes_lost, sizeof g_ro_writes_lost};
+
+void clear_ro_writes() {
+  while (g_ro_writes_lock.test_and_set(std::memory_order_acquire)) {
+  }
+  g_nro_writes = 0;
+  g_ro_writes_lost = false;
+  g_ro_writes_lock.clear(std::memory_order_release);
 }
 
 void note_ro_cache_write(uint64_t addr, uint64_t len) {
-  if (overlaps_ro_cache(addr, len)) g_ro_dirty.store(true, std::memory_order_relaxed);
+  if (!overlaps_ro_cache(addr, len)) return;
+  g_ro_dirty.store(true, std::memory_order_relaxed);
+  Range r{round_down(addr), round_up(addr + len)};
+  while (g_ro_writes_lock.test_and_set(std::memory_order_acquire)) {
+  }
+  // Merge with every range it touches, then keep it.
+  for (int i = 0; i < g_nro_writes;) {
+    const Range& o = g_ro_writes[i];
+    if (o.hi >= r.lo && o.lo <= r.hi) {
+      r.lo = std::min(r.lo, o.lo), r.hi = std::max(r.hi, o.hi);
+      g_ro_writes[i] = g_ro_writes[--g_nro_writes];
+    } else {
+      ++i;
+    }
+  }
+  if (g_nro_writes < kMaxRoWrites)
+    g_ro_writes[g_nro_writes++] = r;
+  else
+    g_ro_writes_lost = true;
+  g_ro_writes_lock.clear(std::memory_order_release);
+}
+
+bool ro_cache_writes(Range* out, int max, int* n) {
+  while (g_ro_writes_lock.test_and_set(std::memory_order_acquire)) {
+  }
+  const bool ok = !g_ro_writes_lost && g_nro_writes <= max;
+  *n = ok ? g_nro_writes : 0;
+  if (ok) memcpy(out, g_ro_writes, sizeof(Range) * static_cast<size_t>(g_nro_writes));
+  g_ro_writes_lock.clear(std::memory_order_release);
+  return ok;
 }
 
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
-void clear_ro_cache_dirty() { g_ro_dirty.store(false, std::memory_order_relaxed); }
+void clear_ro_cache_dirty() {
+  g_ro_dirty.store(false, std::memory_order_relaxed);
+  clear_ro_writes();
+}
 
 void mark(uint64_t addr, uint64_t len, bool v) {
   Guard g;

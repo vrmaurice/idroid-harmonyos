@@ -23,6 +23,7 @@ add_executable(ikernel
   kernel/signals.cpp
   kernel/swap_census.cpp
   kernel/swap_record.cpp
+    kernel/swap_out.cpp
   kernel/isa_compat.cpp
   kernel/entry.S
   kernel/trap.cpp

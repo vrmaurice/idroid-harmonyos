@@ -62,6 +62,9 @@ bool ro_cache_dirty();
 // Whether [addr, addr + len) touches the read-only shared cache.
 bool in_ro_cache(uint64_t addr, uint64_t len);
 void clear_ro_cache_dirty();
+// The page ranges of the read-only cache written since it was mapped, into out[max]; false
+// where there were more than this process could keep (or than max).
+bool ro_cache_writes(Range* out, int max, int* n);
 
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
