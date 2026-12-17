@@ -446,6 +446,13 @@ uint64_t edge_generation;
 uint32_t g_next_wait_token = 0;
 swaprec::Static s_edge_generation{"edge_generation", &edge_generation, sizeof edge_generation};
 swaprec::Static s_wait_token{"wl_wait_token", &g_next_wait_token, sizeof g_next_wait_token};
+// The epoll descriptor's number: a swap hands the descriptor back at it (a restored process
+// with -1 here had its epoll thread spin on EBADF).
+swaprec::Static s_epoll{"kevent_epoll", &g_epoll, sizeof g_epoll};
+// The descriptor watch_network registered for route changes (-1: none), for a restored process
+// to register again.
+int g_network_fd = -1;
+swaprec::Static s_network_fd{"kevent_network_fd", &g_network_fd, sizeof g_network_fd};
 int register_edge(int i, int fd) {
   Knote& k = g_knotes[i];
   mark_tracked_fd(fd);
@@ -488,7 +495,14 @@ void* epoll_main(void*) {
   epoll_event evs[64];
   while (true) {
     int n = epoll_wait(g_epoll, evs, 64, -1);
-    if (n < 0) continue;
+    if (n < 0) {
+      if (errno != EINTR) {
+        static int said = 0;
+        if (!said++) logf("ikernel: kevent: epoll_wait on %d fails (errno %d); waiting", g_epoll, errno);
+        usleep(100 * 1000);  // never a spin: an unusable descriptor stays unusable
+      }
+      continue;
+    }
     KevHold h;
     for (int i = 0; i < n; ++i) {
       if (evs[i].data.u64 == kNetworkEvent) {
@@ -1754,6 +1768,7 @@ void reset_after_fork() {
   g_workq_kq = -1;
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
+  g_network_fd = -1;
   g_threads_started = false;
 }
 
@@ -1764,7 +1779,9 @@ bool watch_network(int fd) {
   epoll_event ev{};
   ev.events = EPOLLIN;
   ev.data.u64 = kNetworkEvent;
-  return epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) == 0;
+  if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) != 0) return false;
+  g_network_fd = fd;
+  return true;
 }
 
 trap::Sys kqueue_create() {
@@ -2222,6 +2239,47 @@ bool swap_save(swaprec::Writer& w, char* why, size_t len) {
 bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
   KevHold h;
   return kevent_load(rec, n, why, len);
+}
+
+// A restored process: its threads again, on the epoll descriptor it was handed back.
+void swap_resume() {
+  if (!g_threads_started) return;
+  KevHold h;
+  // An epoll descriptor handed to another process is no epoll there on HongMeng (epoll_wait:
+  // EINVAL): a new one takes its number, with every registration the knotes say they have.
+  const int fresh = epoll_create1(EPOLL_CLOEXEC);
+  if (fresh >= 0 && g_epoll >= 0 && fresh != g_epoll) {
+    dup3(fresh, g_epoll, O_CLOEXEC);
+    close(fresh);
+  } else if (fresh >= 0) {
+    g_epoll = fresh;
+  }
+  int plain = 0, edges = 0;
+  for (int i = 0; i < g_knote_end; ++i) {
+    Knote& k = g_knotes[i];
+    if (!k.used || k.dying) continue;
+    if (k.in_epoll) {
+      update_epoll(static_cast<int>(k.kev.ident));
+      ++plain;
+    }
+    if (k.edge_fd >= 0 && k.edge_token) {
+      epoll_event ev{};
+      ev.events = epoll_events(k) | EPOLLET;
+      ev.data.u64 = k.edge_token;
+      edges += epoll_ctl(g_epoll, EPOLL_CTL_ADD, k.edge_fd, &ev) == 0;
+    }
+  }
+  if (g_network_fd >= 0) {
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.u64 = kNetworkEvent;
+    epoll_ctl(g_epoll, EPOLL_CTL_ADD, g_network_fd, &ev);
+  }
+  logf("ikernel: kevent: epoll %d made again: %d registrations, %d edges%s", g_epoll, plain, edges,
+       g_network_fd >= 0 ? ", the network watch" : "");
+  create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
+  create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
+  create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
 }
 
 swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {

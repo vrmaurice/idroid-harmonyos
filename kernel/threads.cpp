@@ -99,10 +99,14 @@ struct Worker {
   Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
   bool constrained = false;  // counted in g_constrained while it runs its request
+  bool orphan = false;       // an idle worker of a swapped-out process: libpthread knows its
+                             // thread, which a request starts again with REUSE (swap_resume)
 };
 
 Lock g_wq_lock;
 Worker* g_idle = nullptr;
+std::vector<Worker*> g_orphans;  // under g_wq_lock: see Worker::orphan
+std::vector<WorkerRec> g_saved_idle;  // under g_wq_lock: the idle workers a WORK section names
 constexpr int kMaxWorkers = 4096;
 int g_nworkers = 0;
 
@@ -242,7 +246,13 @@ void start_worker(const Request& rq) {
     futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
     return;
   }
-  Worker* w = new_worker();
+  Worker* w = nullptr;
+  if (!g_orphans.empty()) {  // an idle thread of the process before it was swapped out
+    w = g_orphans.back();
+    g_orphans.pop_back();
+  } else {
+    w = new_worker();
+  }
   if (!w) {
     if (constrained) --g_constrained;
     logf("ikernel: workqueue: no worker available");
@@ -320,7 +330,7 @@ void park_until_request(Worker* w) {
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
   if (!flags) flags = w->req.upcall_flags;
-  return wq_regs(*w, flags, false, r);
+  return wq_regs(*w, flags, w->orphan, r);
 }
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
@@ -394,6 +404,8 @@ void reset_after_fork() {
   t_worker = nullptr;
   new (&g_wq_lock) Lock();
   g_idle = nullptr;
+  g_orphans.clear();
+  g_saved_idle.clear();
   g_nworkers = 0;
   g_constrained = 0;
   g_npending = 0;
@@ -525,6 +537,32 @@ void worker_record(const void* worker, WorkerRec* out) {
   out->constrained = w->constrained;
 }
 
+// A restored process's worker thread (swap_in.cpp): its Worker again, as recorded, counted as
+// a running worker (and a constrained one, if it was).
+// A restored process: the idle workers its record names, as orphans a request starts again.
+void swap_resume() {
+  Hold h(g_wq_lock);
+  for (const WorkerRec& r : g_saved_idle) {
+    auto* w = new Worker;
+    worker_apply(w, r);
+    w->orphan = true;
+    w->serving_wl = 0;
+    w->constrained = false;
+    g_orphans.push_back(w);
+    ++g_nworkers;
+  }
+  g_saved_idle.clear();
+}
+
+void* worker_adopt(const WorkerRec& r) {
+  auto* w = new Worker;
+  worker_apply(w, r);
+  Hold h(g_wq_lock);
+  ++g_nworkers;
+  if (w->constrained) ++g_constrained;
+  return w;
+}
+
 void worker_apply(void* worker, const WorkerRec& r) {
   Worker* w = static_cast<Worker*>(worker);
   w->stack_base = r.stack_base;
@@ -559,6 +597,21 @@ void wq_save(swaprec::Writer& w) {
   h.manager_busy = g_manager_busy.load();
   w.put(h);
   w.put(g_pending, sizeof(Request) * static_cast<size_t>(g_npending));
+  // The idle workers (and idle threads not started again since a swap): libpthread keeps their
+  // threads, which a restored process starts again with REUSE rather than making new ones.
+  int32_t nidle = static_cast<int32_t>(g_orphans.size());
+  for (Worker* i = g_idle; i; i = i->next_idle) ++nidle;
+  w.put(nidle);
+  for (Worker* i = g_idle; i; i = i->next_idle) {
+    WorkerRec r;
+    worker_record(i, &r);
+    w.put(r);
+  }
+  for (Worker* i : g_orphans) {
+    WorkerRec r;
+    worker_record(i, &r);
+    w.put(r);
+  }
   w.end();
 }
 
@@ -570,9 +623,11 @@ bool swap_same_work(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b
   WqHead x, y;
   swaprec::Reader ra(a), rb(b);
   if (!ra.open(swaprec::tag("WORK")) || !rb.open(swaprec::tag("WORK")) || !ra.get(x) || !rb.get(y)) return false;
-  if (memcmp(&x.reg, &y.reg, sizeof x.reg) != 0 || x.npending != y.npending || ra.left() != rb.left()) return false;
-  std::vector<uint8_t> pa(ra.left()), pb(rb.left());
-  return ra.get(pa.data(), pa.size()) && rb.get(pb.data(), pb.size()) && pa == pb;
+  if (memcmp(&x.reg, &y.reg, sizeof x.reg) != 0 || x.npending != y.npending) return false;
+  // The waiting requests; the idle workers after them are threads' too.
+  const size_t n = sizeof(Request) * static_cast<size_t>(x.npending < 0 ? 0 : x.npending);
+  std::vector<uint8_t> pa(n), pb(n);
+  return ra.get(pa.data(), n) && rb.get(pb.data(), n) && pa == pb;
 }
 
 namespace {
@@ -593,6 +648,14 @@ bool wq_load(const uint8_t* rec, size_t n, char* why, size_t len) {
   }
   g_reg = h.reg;
   g_npending = h.npending;
+  g_saved_idle.clear();
+  int32_t nidle = 0;
+  if (r.get(nidle) && nidle > 0 && nidle <= kMaxThreads)
+    for (int32_t k = 0; k < nidle; ++k) {
+      WorkerRec wr;
+      if (!r.get(wr)) break;
+      g_saved_idle.push_back(wr);
+    }
   return true;
 }
 }  // namespace

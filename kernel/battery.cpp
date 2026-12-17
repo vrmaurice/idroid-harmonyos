@@ -141,6 +141,20 @@ uint64_t add_interest(uint32_t port, const uint64_t refs[8], uint64_t service_no
   return c.notifier;
 }
 
+void swap_resume() {
+  std::lock_guard<std::mutex> hold(g_clients_lock);
+  if (!g_watching) return;
+  g_watching = false;
+  if (g_clients.empty()) return;
+  uint32_t low = g_clients[0].generation;
+  for (const Client& c : g_clients) low = c.generation < low ? c.generation : low;
+  pthread_t thread;
+  if (create_host_thread(&thread, nullptr, watch_main, reinterpret_cast<void*>(static_cast<uintptr_t>(low))) == 0) {
+    pthread_detach(thread);
+    g_watching = true;
+  }
+}
+
 void before_fork() { g_clients_lock.lock(); }
 
 void after_fork(bool child) {

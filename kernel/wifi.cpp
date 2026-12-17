@@ -938,6 +938,17 @@ void before_fork() {
   g_kev_lock.lock();
 }
 
+void swap_resume() {
+  std::lock_guard<std::mutex> hold(g_kev_lock);
+  if (!g_kev_watching) return;
+  g_kev_watching = false;
+  pthread_t t;
+  if (create_host_thread(&t, nullptr, kev_watch_main, reinterpret_cast<void*>(static_cast<uintptr_t>(g_kev_seen))) == 0) {
+    pthread_detach(t);
+    g_kev_watching = true;
+  }
+}
+
 void after_fork(bool child) {
   if (child) {
     for (const auto& s : g_kev_sockets) close(s.write_fd);

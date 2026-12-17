@@ -20,6 +20,11 @@ void init_first(int32_t pid);
 void set_max_procs(int n);
 int32_t self_pid();
 pid_t fork_for_restore();
+void swap_mark_out();
+int swap_become(int32_t pid);
+void swap_lost(int32_t pid);
+int swapped_task(int32_t pid);
+bool any_swapped();
 bool take_restore_place(int32_t keep_pid);  // false: no room in the process budget
 void give_restore_place();
 

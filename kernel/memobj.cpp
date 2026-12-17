@@ -312,7 +312,9 @@ void collect() {
   memset(mapped, 0, sizeof mapped);
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
-  bool complete = true;
+  // A swapped-out process (swap_in.cpp) maps its files again from their paths when it comes
+  // back, and no host process maps them meanwhile: nothing is freed while one is out.
+  bool complete = !proc::any_swapped();
   for (int k = 0; k < n && complete; ++k) {
     char p[64];
     snprintf(p, sizeof p, "/proc/%d/maps", pids[k]);

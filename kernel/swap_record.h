@@ -102,16 +102,18 @@ IDROID_SWAP_HALVES
 }  // namespace idroid::swaprec
 
 namespace idroid {
-namespace kevent { IDROID_SWAP_HALVES }
-namespace ipc { IDROID_SWAP_HALVES }
+// swap_resume: in a restored process (swap_in.cpp), once its sections are loaded, starts again
+// the helper threads the record says the process had.
+namespace kevent { IDROID_SWAP_HALVES void swap_resume(); }
+namespace ipc { IDROID_SWAP_HALVES void swap_resume(); }
 namespace iokit { IDROID_SWAP_HALVES }
-namespace battery { IDROID_SWAP_HALVES }
-namespace wifi { IDROID_SWAP_HALVES }
+namespace battery { IDROID_SWAP_HALVES void swap_resume(); }
+namespace wifi { IDROID_SWAP_HALVES void swap_resume(); }
 namespace memobj { IDROID_SWAP_HALVES }
 namespace iosurface { IDROID_SWAP_HALVES }
 namespace vm { IDROID_SWAP_HALVES }
 namespace loader { IDROID_SWAP_HALVES }
-namespace threads { IDROID_SWAP_HALVES }
+namespace threads { IDROID_SWAP_HALVES void swap_resume(); }
 namespace trap {
 namespace bsd_swap { IDROID_SWAP_HALVES }  // BSDS (bsd.cpp)
 namespace net_swap { IDROID_SWAP_HALVES }  // NETS (bsd_net.cpp)

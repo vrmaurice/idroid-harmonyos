@@ -40,6 +40,8 @@ struct Image {
   std::vector<std::string> paths;
   size_t regions = 0, anon = 0, file = 0, cache = 0, twice = 0, reserved = 0, shared = 0;
   uint64_t pages = 0, bytes = 0;
+  size_t unreported = 0;          // file mappings with changed pages that smaps showed none in
+  uint64_t unreported_pages = 0;
 };
 
 // Writes this process's guest memory into memfds. Every other guest thread must stand still

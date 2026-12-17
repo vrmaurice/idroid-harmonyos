@@ -126,6 +126,8 @@ inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal
 // `timeout_ns` the freeze fails and names it. thaw_threads lets every thread go.
 inline constexpr int kSwapSignal = 61;   // ends a blocking call for a freeze (no SA_RESTART)
 inline constexpr int kDrillSignal = 62;  // kill -62 PID from outside: freeze, wait, thaw
+inline constexpr int kSwapOutSignal = 60;  // kill -60 PID from outside: swap the process out for real
+inline constexpr int kResumeSignal = 59;   // a restored process's new thread enters its guest context
 struct FreezeResult {
   bool ok;
   int threads;   // guest threads
@@ -208,6 +210,14 @@ struct SwapThreads {
 };
 void signals_swap_save(swaprec::Writer& w);
 bool signals_swap_load(const uint8_t* rec, size_t n, char* why, size_t len, SwapThreads* threads);
+// A restored process: its standing threads come back where they stood (how many started, or -1
+// with `why`), and the host side of its guest signal dispositions.
+// `here`: the thread the caller resumes itself (swap_resume_here), the one whose host tid was
+// leader_tid if there is one; the count includes it.
+int swap_recreate_threads(const uint8_t* rec, size_t n, int32_t leader_tid, void** here, char* why, size_t len);
+[[noreturn]] void swap_resume_here(void* first);
+void swap_forget_threads();
+void swap_reinstall_dispositions();
 
 }  // namespace idroid
 

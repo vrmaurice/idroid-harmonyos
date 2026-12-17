@@ -18,6 +18,8 @@ this end asks of it.
       Asks the app to run its declared-process probe (Probe.java); the report arrives in
       build/devlink/logs as probe-*.txt after about three minutes.
   scripts/devlink.py drill [--count 1] [--every 15] [--only NAME]
+  scripts/devlink.py swap --only NAME
+      Swaps those processes out for real (process swapping, phase 3); they come back 10 s later.
       Asks the app for swap drills: every iOS process freezes all its threads, holds them
       2 s and thaws them (docs/process-swapping-plan.md, phase 1); ikernel.log says how.
   scripts/devlink.py shot
@@ -211,6 +213,15 @@ def drill(args):
               "taken" if not os.path.exists(CMD) else "not taken (is the app open?)"), flush=True)
 
 
+def swap(args):
+    ask("swap " + args.only)
+    end = time.time() + 30
+    while os.path.exists(CMD) and time.time() < end:
+        time.sleep(0.5)
+    print("devlink: swap of *%s* %s" % (args.only, "taken" if not os.path.exists(CMD) else "not taken (is the app open?)"),
+          flush=True)
+
+
 def probe(args):
     ask("probe")
     print("devlink: asked the app to run its probe; the report comes in about three minutes")
@@ -257,10 +268,12 @@ def main():
     d.add_argument("--count", type=int, default=1)
     d.add_argument("--every", type=int, default=15)
     d.add_argument("--only", default="", help="drill only the processes whose name contains this")
+    sw = sub.add_parser("swap")
+    sw.add_argument("--only", required=True, help="swap out the processes whose name contains this")
     u = sub.add_parser("push")
     u.add_argument("--apk", default=os.path.join(ROOT, "build", "apk", "idroid.apk"))
     args = p.parse_args()
-    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill}[args.what](args) or 0
+    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill, "swap": swap}[args.what](args) or 0
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/uio.h>
 #include <sys/socket.h>
 #include <linux/futex.h>
 #include <poll.h>
@@ -36,7 +38,10 @@
 #include <ctime>
 #include <string>
 
+#include "battery.h"
 #include "commpage.h"
+#include "ipc.h"
+#include "wifi.h"
 #include "iokit.h"
 #include "iosurface.h"
 #include "kevent.h"
@@ -90,6 +95,7 @@ struct Hello {
   int32_t pid, host_pid;
   uint32_t nfds, nmemfds;  // nmemfds: the memory memfds, then one more: the record
   uint8_t dry;
+  uint32_t hold_ms;  // a real swap: how long launchd's process keeps it out (until there are wake triggers)
 };
 
 struct FdInfo {
@@ -156,6 +162,19 @@ void set_timeout(int sock, int which, int seconds) {
 }
 
 // The open descriptors, from /proc/self/fd.
+// What each descriptor is, as /proc/self/fd says: "4=anon_inode:[eventpoll] 5=socket:[..]".
+std::string fd_names(const std::vector<int>& fds) {
+  std::string out;
+  for (int fd : fds) {
+    char link[64], target[96] = "";
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    const ssize_t k = readlink(link, target, sizeof target - 1);
+    if (k > 0) target[k] = 0;
+    out += " " + std::to_string(fd) + "=" + target;
+  }
+  return out;
+}
+
 std::vector<int> open_fds() {
   std::vector<int> out;
   DIR* d = opendir("/proc/self/fd");
@@ -252,6 +271,8 @@ std::string where_differs(uint32_t tag, const std::vector<uint8_t>& a, const std
 
 struct Session {
   Hello h;
+  long long due = 0;  // held: when it comes back
+  int tries = 0;      // held: attempts that found no place in the budget
   int pair = -1;
   std::vector<FdInfo> infos;
   std::vector<int> fds;     // the process's descriptors, as received
@@ -439,6 +460,7 @@ bool map_memory(const swapout::Image& img, const std::vector<int>& memfds, char*
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   vm::reset_lock_after_fork();
+  swap_forget_threads();
   for (size_t i = 0; i < s.infos.size(); ++i) {
     const FdInfo& f = s.infos[i];
     if (dup3(s.fds[i], f.num, f.cloexec ? O_CLOEXEC : 0) != f.num) quit("restore: descriptor %d (errno %d)", f.num, errno);
@@ -446,11 +468,17 @@ bool map_memory(const swapout::Image& img, const std::vector<int>& memfds, char*
   }
 
   // Memory, then every module's section.
-  logf("ikernel: restore child of pid %d: descriptors in place", s.h.pid);
+  {
+    std::vector<int> nums;
+    for (const FdInfo& f : s.infos) nums.push_back(f.num);
+    logf("ikernel: restore child of pid %d: descriptors in place:%s", s.h.pid, fd_names(nums).c_str());
+  }
   char why[160] = "";
   if (!map_memory(img, s.memfds, why, sizeof why)) quit("restore: memory: %s", why);
   const long long t_mem = mono_ms();
   logf("ikernel: restore child of pid %d: memory in place", s.h.pid);
+  // The helper-thread flags it inherited are launchd's process's: none of those threads is here.
+  ipc::become_task(proc::swapped_task(s.h.pid));
   for (const Half& m : kHalves) {
     if (!m.load(rec, nrec, why, sizeof why)) quit("restore: %s: %s", m.name, why);
     logf("ikernel: restore child of pid %d: %s loaded", s.h.pid, m.name);
@@ -482,10 +510,47 @@ bool map_memory(const swapout::Image& img, const std::vector<int>& memfds, char*
     }
   }
   if (!differ.empty()) quit("restore: sections written differently: %s", differ.c_str());
-  quit("restore: ok: %zu regions, %zu descriptors, %zu sections, %d threads (%d dormant), "
-       "memory %lld ms, sections %lld ms, checks %lld ms",
-       img.regions, s.infos.size(), std::size(kHalves), threads.standing, threads.dormant, t_mem - t0, t_load - t_mem,
-       mono_ms() - t_load);
+  if (s.h.dry)
+    quit("restore: ok: %zu regions, %zu descriptors, %zu sections, %d threads (%d dormant), "
+         "memory %lld ms, sections %lld ms, checks %lld ms",
+         img.regions, s.infos.size(), std::size(kHalves), threads.standing, threads.dormant, t_mem - t0,
+         t_load - t_mem, mono_ms() - t_load);
+
+  // A real swap: this process becomes the swapped one and goes on where it stood.
+  if (proc::swap_become(s.h.pid) < 0) quit("restore: pid %d is not swapped out", s.h.pid);
+  for (int fd : s.memfds) close(fd);  // (their mappings keep them)
+  swap_reinstall_dispositions();
+  kevent::swap_resume();
+  ipc::swap_resume();
+  battery::swap_resume();
+  wifi::swap_resume();
+  threads::swap_resume();
+  start_swap_drill();
+  void* here = nullptr;
+  const int made = swap_recreate_threads(rec, nrec, s.h.host_pid, &here, why, sizeof why);
+  if (made < 0) quit("restore: threads: %s", why);  // (the swapper then ends it)
+  {
+    // Whether this process can read its own memory through the host (sysctl and memobj do).
+    uint64_t probe = 0x5a5a, back = 0;
+    iovec l{&back, 8}, rm{&probe, 8};
+    const ssize_t pr = process_vm_readv(getpid(), &l, 1, &rm, 1, 0);
+    logf("ikernel: restore of pid %d: process_vm_readv on itself %s (errno %d), dumpable %d", s.h.pid,
+         pr == 8 && back == probe ? "works" : "FAILS", pr == 8 ? 0 : errno, prctl(PR_GET_DUMPABLE));
+  }
+  logf("ikernel: restore of pid %d: resumed as host %d with %d of %d threads (%lld ms)", s.h.pid, getpid(), made,
+       threads.standing, mono_ms() - t0);
+  answer(s.pair, "restore: resumed: %d of %d threads, %zu regions, %zu descriptors, %lld ms", made, threads.standing,
+         img.regions, s.infos.size(), mono_ms() - t0);
+  close(s.pair);
+  munmap(const_cast<uint8_t*>(rec), nrec);
+  close(recfd);
+  if (here) swap_resume_here(here);  // the process's main thread (or another) goes on here
+  // No thread stood (all were idle): this one stays, doing nothing, since with its first thread
+  // gone a process's /proc/<pid>/maps and smaps read empty.
+  sigset_t all;
+  sigfillset(&all);
+  pthread_sigmask(SIG_BLOCK, &all, nullptr);
+  for (;;) pause();
 #undef quit
 }
 
@@ -515,8 +580,111 @@ bool receive_session(Session& s) {
   return take(s.h.nfds, true, s.fds) && take(s.h.nmemfds + 1, false, s.memfds);
 }
 
+void close_session(Session& s) {
+  for (int fd : s.fds) close(fd);
+  for (int fd : s.memfds) close(fd);
+  if (s.pair >= 0) close(s.pair);
+  s.fds.clear();
+  s.memfds.clear();
+  s.pair = -1;
+}
+
+// Swapped-out processes, with all they need to come back.
+std::vector<Session*> g_held;
+
+// A real swap: the process has handed everything over. It checks its memory once more and,
+// unchanged, marks itself swapped out and exits; or it stays (then it is not swapped out).
+void hold(Session* s) {
+  send_fds(s->pair, "held", 5, nullptr, 0);
+  set_timeout(s->pair, SO_RCVTIMEO, 5);
+  char said[16] = "";
+  std::vector<int> none;
+  const ssize_t r = recv_fds(s->pair, said, sizeof said - 1, none);
+  for (int fd : none) close(fd);
+  if (proc::swapped_task(s->h.pid) < 0) {
+    logf("ikernel: swapper: pid %d stays (%s)", s->h.pid, r > 0 ? said : "it said nothing");
+    close_session(*s);
+    delete s;
+    return;
+  }
+  // Its old host process: launchd's own wait may reap it first.
+  for (int waited = 0; waited < 3000; waited += 10) {
+    const pid_t w = waitpid(s->h.host_pid, nullptr, WNOHANG);
+    if (w == s->h.host_pid || (w < 0 && errno == ECHILD)) break;
+    struct timespec ts = {0, 10 * 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  close(s->pair);
+  s->pair = -1;
+  s->due = mono_ms() + s->h.hold_ms;
+  logf("ikernel: swapper: pid %d swapped out (host %d gone): holding %zu descriptors and %zu memfds, back in %u ms",
+       s->h.pid, s->h.host_pid, s->fds.size(), s->memfds.size(), s->h.hold_ms);
+  g_held.push_back(s);
+}
+
+// Brings a held process back. False: no place in the budget yet (it is tried again).
+bool bring_back(Session& s) {
+  const long long t0 = mono_ms();
+  if (!proc::take_restore_place(s.h.pid)) {
+    if (++s.tries == 1) logf("ikernel: swapper: pid %d waits for a place in the process budget", s.h.pid);
+    s.due = t0 + 1000;
+    return false;
+  }
+  int ans[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ans) != 0) {
+    proc::give_restore_place();
+    s.due = t0 + 1000;
+    return false;
+  }
+  const pid_t child = proc::fork_for_restore();
+  if (child == 0) {
+    close(ans[0]);
+    s.pair = ans[1];
+    restore_child(s);
+  }
+  close(ans[1]);
+  char text[512] = "";
+  ssize_t r = -1;
+  if (child > 0) {
+    set_timeout(ans[0], SO_RCVTIMEO, 10);
+    std::vector<int> none;
+    r = recv_fds(ans[0], text, sizeof text - 1, none);
+    for (int fd : none) close(fd);
+    if (r > 0) text[r] = 0;
+  }
+  close(ans[0]);
+  const bool resumed = r > 0 && strncmp(text, "restore: resumed", 16) == 0;
+  logf("ikernel: swapper: pid %d back in (restore child %d): %s (%lld ms)", s.h.pid, child,
+       r > 0 ? text : child < 0 ? "no fork" : "no answer", mono_ms() - t0);
+  if (!resumed) {
+    // A failed restore is the process's crash: it ends as killed, and launchd hears of it.
+    if (child > 0) {
+      kill(child, SIGKILL);
+      waitpid(child, nullptr, 0);
+    }
+    proc::give_restore_place();
+    proc::swap_lost(s.h.pid);
+  }
+  return true;
+}
+
+void bring_back_due() {
+  const long long now = mono_ms();
+  for (size_t i = 0; i < g_held.size();) {
+    Session* s = g_held[i];
+    if (s->due > now || !bring_back(*s)) {
+      ++i;
+      continue;
+    }
+    close_session(*s);
+    delete s;
+    g_held.erase(g_held.begin() + static_cast<long>(i));
+  }
+}
+
 void* swapper_main(void*) {
   for (;;) {
+    bring_back_due();
     Session s;
     int32_t host_pid = 0;
     int64_t nonce = 0;
@@ -532,7 +700,9 @@ void* swapper_main(void*) {
         }
       }
       if (!have) {
-        const timespec ts = {1, 0};
+        long long wait_ms = 1000;
+        for (const Session* held : g_held) wait_ms = std::min(wait_ms, std::max(10LL, held->due - mono_ms()));
+        const timespec ts = {static_cast<time_t>(wait_ms / 1000), static_cast<long>(wait_ms % 1000) * 1000000};
         futex_shared(&g_rv->seq, FUTEX_WAIT, seen, &ts);
         continue;
       }
@@ -564,6 +734,11 @@ void* swapper_main(void*) {
       logf("ikernel: swapper: pid %d: handover incomplete (%zu of %u descriptors, %zu of %u memfds)", s.h.pid,
            s.fds.size(), s.h.nfds, s.memfds.size(), s.h.nmemfds + 1);
       answer(s.pair, "restore: handover incomplete");
+    } else if (!s.h.dry) {
+      logf("ikernel: swapper: pid %d (host %d): %zu descriptors and %zu memfds in %lld ms", s.h.pid, s.h.host_pid,
+           s.fds.size(), s.memfds.size(), mono_ms() - t0);
+      hold(new Session(std::move(s)));
+      continue;
     } else if (!proc::take_restore_place(s.h.pid)) {
       answer(s.pair, "restore: no room in the process budget");
     } else {
@@ -622,7 +797,9 @@ bool build_record(const swapout::Image& img, std::vector<uint8_t>& out, char* wh
   return true;
 }
 
-bool dry_run(const swapout::Image& img, const std::vector<uint8_t>& record, char* text, size_t len) {
+namespace {
+bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, uint32_t hold_ms, char* text,
+               size_t len) {
   if (!g_rv) {
     snprintf(text, len, "no swapper");
     return false;
@@ -663,6 +840,9 @@ bool dry_run(const swapout::Image& img, const std::vector<uint8_t>& record, char
   std::vector<int> fds;
   for (int fd : open_fds()) {
     if (fd == ls || fd == rec || shared_by_all(fd)) continue;
+    // The snapshot's own memfds go over as memory, not as the process's descriptors (a restored
+    // process kept every earlier snapshot's).
+    if (std::find(img.memfds.begin(), img.memfds.end(), fd) != img.memfds.end()) continue;
     struct stat st;
     if (fstat(fd, &st) != 0) continue;
     const int fl = fcntl(fd, F_GETFD);
@@ -700,7 +880,7 @@ bool dry_run(const swapout::Image& img, const std::vector<uint8_t>& record, char
   set_timeout(mine, SO_RCVTIMEO, 3);
   set_timeout(mine, SO_SNDTIMEO, 5);
   Hello h{kMagic, proc::self_pid(), getpid(), static_cast<uint32_t>(fds.size()),
-          static_cast<uint32_t>(img.memfds.size()), 1};
+          static_cast<uint32_t>(img.memfds.size()), static_cast<uint8_t>(hold_ms == 0), hold_ms};
   if (!send_fds(mine, &h, sizeof h, nullptr, 0)) {
     snprintf(text, len, "no hello (errno %d)", errno);
     return false;
@@ -782,7 +962,46 @@ bool dry_run(const swapout::Image& img, const std::vector<uint8_t>& record, char
     return false;
   }
   text[std::min<size_t>(static_cast<size_t>(r), len - 1)] = 0;
-  return true;
+  if (hold_ms == 0) return true;
+  // A real swap: launchd's process holds everything. A frozen thread counted as idle may still
+  // have taken a message or a work item since the snapshot: the memory is checked once more.
+  if (strcmp(text, "held") != 0) return false;
+  char bad[96] = "";
+  if (const size_t nbad = swapout::check(img, bad, sizeof bad)) {
+    send_fds(mine, "abort", 6, nullptr, 0);
+    snprintf(text, len, "memory changed after the snapshot (%zu regions, first %s)", nbad, bad);
+    return false;
+  }
+  {
+    std::string anon;
+    for (const swapout::Region& r : img.table)
+      if (r.kind == swapout::Kind::kAnon) {
+        char one[64];
+        snprintf(one, sizeof one, " %llx-%llx", (unsigned long long)r.lo, (unsigned long long)r.hi);
+        anon += one;
+      }
+    logf("ikernel: swap out: pid %d: anonymous regions:%s", proc::self_pid(), anon.c_str());
+    logf("ikernel: swap out: pid %d: descriptors:%s", proc::self_pid(), fd_names(fds).c_str());
+  }
+  logf("ikernel: swap out: pid %d (%s): swapped out, back in %u ms", proc::self_pid(), g_exe_path, hold_ms);
+  proc::swap_mark_out();
+  send_fds(mine, "gone", 5, nullptr, 0);
+  syscall(SYS_exit_group, 0);  // silently: no on_exit, the task and its ports stay
+  __builtin_unreachable();
+}
+}  // namespace
+
+bool dry_run(const swapout::Image& img, const std::vector<uint8_t>& record, char* text, size_t len) {
+  return hand_over(img, record, 0, text, len);
+}
+
+bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, uint32_t hold_ms, char* text,
+              size_t len) {
+  if (proc::ppid_of(proc::self_pid()) != 1) {
+    snprintf(text, len, "not launchd's child");
+    return false;
+  }
+  return hand_over(img, record, hold_ms ? hold_ms : 1, text, len);
 }
 
 }  // namespace idroid::swapin

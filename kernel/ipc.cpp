@@ -1534,6 +1534,9 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   return true;
 }
 std::atomic<bool> g_watch_started{false};
+// What a swap record says of the two helper threads: in a restored process, swap_resume starts
+// them (the flags above are launchd's process's until become_task clears them).
+bool g_resume_timer = false, g_resume_watch = false;
 std::atomic<ReadyHook> g_hook{nullptr};
 std::atomic<ReadyBatchHook> g_batch_hook{nullptr};
 
@@ -3058,6 +3061,8 @@ namespace {
 void ipc_save(swaprec::Writer& w) {
   w.begin(swaprec::tag("IPCT"));
   w.put(g_task);
+  w.put(static_cast<uint8_t>(g_timer_started || g_resume_timer));
+  w.put(static_cast<uint8_t>(g_watch_started || g_resume_watch));
   w.put(g_ntimers);
   w.put(g_timers_all);
   w.put(g_timers, sizeof(uint32_t) * (g_ntimers < kTimerList ? g_ntimers : kTimerList));
@@ -3072,16 +3077,29 @@ bool ipc_load(const uint8_t* rec, size_t n, char* why, size_t len) {
   g_timers_all = false;
   swaprec::Reader r(rec, n);
   int task;
-  if (!r.open(swaprec::tag("IPCT")) || !r.get(task) || !r.get(g_ntimers) || !r.get(g_timers_all) ||
+  uint8_t timer, watch;
+  if (!r.open(swaprec::tag("IPCT")) || !r.get(task) || !r.get(timer) || !r.get(watch) || !r.get(g_ntimers) ||
+      !r.get(g_timers_all) ||
       !r.get(g_timers, sizeof(uint32_t) * (g_ntimers < kTimerList ? g_ntimers : kTimerList))) {
     g_timers_all = true;  // the timer thread then walks the port table: nothing is lost
     snprintf(why, len, "unreadable");
     return false;
   }
   g_task = task;
+  g_resume_timer = timer;
+  g_resume_watch = watch;
   return true;
 }
 }  // namespace
+
+// A restored process (become_task has cleared the helper flags it inherited): the timer and
+// port-watch threads the record says it had.
+void swap_resume() {
+  const bool timer = g_resume_timer, watch = g_resume_watch;
+  g_resume_timer = g_resume_watch = false;
+  if (timer) kick_timer();
+  if (watch) start_watch();
+}
 
 bool swap_save(swaprec::Writer& w, char* why, size_t len) {
   IpcHold h;

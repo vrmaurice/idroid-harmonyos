@@ -217,7 +217,10 @@ bool take(Image& img, char* why, size_t why_len) {
         }
         for (uint64_t i = 0; i < n; ++i)
           if ((scan_all || (resident[i] & 1)) && !all_zero(page_at(i), ps)) pages.push_back(static_cast<uint32_t>(i));
-      } else if (r.kind == Kind::kFile && m.anon_kb + m.swap_kb) {
+      } else if (r.kind == Kind::kFile && (m.prot & PROT_READ)) {
+        // Every page is compared, whatever smaps says: on HongMeng it showed no private pages
+        // for mappings with changed ones (a restored process found the cache's writable data
+        // as the file has it).
         const int f = open(m.path.c_str(), O_RDONLY | O_CLOEXEC);
         if (f < 0) return fail("cannot open %s again (errno %d)", m.path.c_str(), errno);
         struct stat st;
@@ -229,6 +232,10 @@ bool take(Image& img, char* why, size_t why_len) {
           if (memcmp(page_at(i), file_page.data(), ps) != 0) pages.push_back(static_cast<uint32_t>(i));
         }
         close(f);
+        if (!pages.empty() && !(m.anon_kb + m.swap_kb)) {
+          ++img.unreported;
+          img.unreported_pages += pages.size();
+        }
       }
       if (!pages.empty() && !(m.prot & PROT_READ)) return fail("an unreadable mapping at %#llx", (unsigned long long)m.lo);
       if (!pages.empty()) {

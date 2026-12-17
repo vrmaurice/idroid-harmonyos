@@ -84,7 +84,7 @@ static bool is_deliverable_darwin_sig(int dsig) {
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
       lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
-      lsig == kSwapSignal || lsig == kDrillSignal)
+      lsig == kSwapSignal || lsig == kDrillSignal || lsig == kSwapOutSignal || lsig == kResumeSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -99,6 +99,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kSwapSignal);
   sigaddset(&set, kDrillSignal);
+  sigaddset(&set, kSwapOutSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -119,10 +120,13 @@ static void dump_signal_mask(int how) {
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kSwapSignal);
   sigaddset(&set, kDrillSignal);
+  sigaddset(&set, kSwapOutSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
 void swap_drill_requested();
+void swap_out_requested();
+void resume_entry(int, siginfo_t*, void*);
 
 namespace {
 
@@ -605,6 +609,10 @@ bool dormant(const ucontext_t* in) {
 }
 
 std::atomic<uint32_t> g_drill_req{0};
+std::atomic<bool> g_swap_for_real{false};  // the next drill swaps the process out (kSwapOutSignal)
+// How long a swapped-out process stays out: until there are wake triggers (phase 4), a swap
+// brings it back after this.
+constexpr uint32_t kSwapHoldMs = 10000;
 pid_t g_drill_pid = 0;
 
 void* drill_main(void*) {
@@ -615,6 +623,7 @@ void* drill_main(void*) {
       continue;
     }
     seen = v;
+    const bool for_real = g_swap_for_real.exchange(false, std::memory_order_acq_rel);
     const FreezeResult r = freeze_threads(500LL * 1000 * 1000);
     if (r.ok && swap_round_trip_all()) {
       // Phase 3, step 1: the memory a swap would write out, taken and thrown away.
@@ -630,6 +639,9 @@ void* drill_main(void*) {
              proc::self_pid(), g_exe_path, img.regions, img.anon, img.file, img.cache, img.twice, img.shared, img.reserved,
              (unsigned long long)img.pages, (unsigned long long)(img.bytes >> 10), img.memfds.size(), img.memr.size(),
              took / 1000000, nbad ? ", CHANGED meanwhile: " : "", bad);
+        if (img.unreported)
+          logf("ikernel: swap out: pid %d (%s): %zu file mappings had %llu changed pages smaps did not show",
+               proc::self_pid(), g_exe_path, img.unreported, (unsigned long long)img.unreported_pages);
         // Phase 3, step 2: launchd's process rebuilds it in a restore child, which checks it
         // and exits; this process goes on (pid 1 is launchd's process itself).
         std::vector<uint8_t> record;
@@ -637,6 +649,10 @@ void* drill_main(void*) {
         if (proc::self_pid() == 1) {
         } else if (!swapin::build_record(img, record, why, sizeof why)) {
           logf("ikernel: swap dry run: pid %d (%s): no record: %s", proc::self_pid(), g_exe_path, why);
+        } else if (for_real) {
+          // Phase 3, step 3: a real swap. Returns only where the process stays.
+          swapin::swap_out(img, record, kSwapHoldMs, text, sizeof text);
+          logf("ikernel: swap out: pid %d (%s): stays: %s", proc::self_pid(), g_exe_path, text);
         } else {
           const long long d0 = mono_ns();
           const bool answered = swapin::dry_run(img, record, text, sizeof text);
@@ -742,6 +758,11 @@ void thaw_threads() {
     if (__atomic_sub_fetch(&th->suspend_count, 1, __ATOMIC_SEQ_CST) == 0)
       futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
   }
+}
+
+void swap_out_requested() {
+  g_swap_for_real.store(true, std::memory_order_release);
+  swap_drill_requested();
 }
 
 void swap_drill_requested() {
@@ -1609,6 +1630,8 @@ bool probe_hit(ucontext_t* uc) {
   return false;
 }
 
+size_t read_guest_some(uint64_t at, void* out, size_t n);
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -1620,6 +1643,30 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
+  if (sig == SIGTRAP) {
+    // A guest trap (__builtin_trap after a failed check): the code that led to it, and what its
+    // first arguments point to, which the check was most likely about.
+    // Read directly, the pages checked mapped first (mincore): process_vm_readv is the thing
+    // in doubt in a restored process.
+    auto mapped_read = [](uint64_t at, void* out, size_t n) -> size_t {
+      if (!vm::range_in_guest(at, n)) return 0;
+      const uint64_t ps = 4096;
+      for (uint64_t pg = at & ~(ps - 1); pg < at + n; pg += ps) {
+        unsigned char v;
+        if (mincore(reinterpret_cast<void*>(pg), ps, &v) != 0) return 0;
+      }
+      memcpy(out, reinterpret_cast<const void*>(at), n);
+      return n;
+    };
+    uint32_t code[9] = {};
+    const size_t got = mapped_read(m.pc - 32, code, sizeof code);
+    char words[9 * 9 + 1] = "";
+    for (size_t k = 0; k < got / 4; ++k) snprintf(words + k * 9, 10, " %08x", code[k]);
+    uint64_t at[3] = {};
+    for (int k = 0; k < 3; ++k) mapped_read(m.regs[k], &at[k], 8);
+    logf("  code from pc-32:%s; [x0] %#llx [x1] %#llx [x2] %#llx", words, (unsigned long long)at[0],
+         (unsigned long long)at[1], (unsigned long long)at[2]);
+  }
   log_guest_frames(m.regs[29]);
   log_crash_messages();
 }
@@ -1656,6 +1703,14 @@ bool emulate_sysreg(ucontext_t* uc) {
 void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
   int saved = errno;
   int self = static_cast<int>(gettid());
+  {
+    const uint64_t sp = reinterpret_cast<uint64_t>(__builtin_frame_address(0));
+    const uint64_t left = sp & (ThreadHost::kStackSize - 1);
+    if (left < 0x20000)
+      logf("ikernel: dump: thread %d enters with %llu KB of its signal stack left (sp %#llx, interrupted pc %#llx sp %#llx)",
+           self, (unsigned long long)(left >> 10), (unsigned long long)sp, (unsigned long long)uc->uc_mcontext.pc,
+           (unsigned long long)uc->uc_mcontext.sp);
+  }
   if (si->si_code == SI_USER) {
     int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     char buf[4096];
@@ -1945,6 +2000,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     swap_drill_requested();
     return;
   }
+  if (sig == kSwapOutSignal) {
+    swap_out_requested();
+    return;
+  }
   if (sig == kSuspendSignal) {
     // thread_suspend_port: in guest code the thread stands here; in a call the suspender
     // takes the call's registers (call_state); elsewhere (on the way in or out of a call)
@@ -2164,9 +2223,65 @@ void install_signal_handlers() {
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
   if (sigaction(kDrillSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDrillSignal);
+  if (sigaction(kSwapOutSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSwapOutSignal);
+  {
+    struct sigaction ra{};  // not through idroid_signal_entry: see resume_entry
+    ra.sa_sigaction = resume_entry;
+    ra.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&ra.sa_mask);
+    if (sigaction(kResumeSignal, &ra, nullptr) != 0) fatal("sigaction %d", kResumeSignal);
+  }
   sa.sa_flags &= ~SA_RESTART;  // the point of it: the wait it lands in returns EINTR
   if (sigaction(kSwapSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSwapSignal);
   dump_signal_mask(SIG_BLOCK);
+}
+
+// The host side of a guest disposition: the Linux handler (or SIG_DFL / SIG_IGN) its signal
+// gets. Also what a restored process (swap_in.cpp) puts back for each of its dispositions.
+void install_host_disposition(int dsig, const GuestSigAction& new_act) {
+  if (is_deliverable_darwin_sig(dsig)) {
+    int lsig = proc::darwin_signal_to_linux(dsig);
+    if (lsig > 0) {
+      struct sigaction sa{};
+      sigemptyset(&sa.sa_mask);
+      if (dsig == 20 /*SIGCHLD*/) {
+        bool autoreap = (new_act.handler == 1) || ((new_act.flags & kDarwinSaNocldwait) != 0);
+        bool caught = (new_act.handler > 1 && new_act.tramp && vm::in_guest(new_act.tramp));
+        g_sigchld_autoreap.store(autoreap, std::memory_order_release);
+        g_sigchld_caught.store(caught, std::memory_order_release);
+        if (autoreap) __atomic_store_n(&g_need_reap_children, 1, __ATOMIC_RELEASE);
+        // Never forward SIG_IGN or SA_NOCLDWAIT on SIGCHLD to Linux: kernel auto-reaping
+        // would bypass ikernel's waitpid cleanup and leak shared Proc table slots.
+        // When SIGCHLD is not caught by the guest (SIG_DFL, SIG_IGN, or SIG_DFL|SA_NOCLDWAIT),
+        // keep Linux SIG_DFL so exiting children never interrupt blocking syscalls (read,
+        // poll, select, pselect, nanosleep, ...) with EINTR; ikernel reaps zombies internally.
+        if (!caught) {
+          sa.sa_handler = SIG_DFL;
+          if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
+          sigaction(lsig, &sa, nullptr);
+        } else {
+          sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
+          sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+          if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
+          if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
+          apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
+          sigaction(lsig, &sa, nullptr);
+        }
+      } else if (new_act.handler == 0 || new_act.handler == 1) {
+        sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : SIG_DFL;
+        sigaction(lsig, &sa, nullptr);
+      } else if (new_act.tramp && vm::in_guest(new_act.tramp)) {
+        // Do not set Linux SA_RESTART: caught signals must interrupt blocking host
+        // syscalls so call_leave delivers the guest handler immediately; eligible
+        // syscalls with guest SA_RESTART are rewound in deliver_pending_guest_signal.
+        sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
+        apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
+        sigaction(lsig, &sa, nullptr);
+      }
+    }
+  }
 }
 
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
@@ -2197,49 +2312,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
     }
     if (nsa_addr) {
       g_guest_actions[dsig] = new_act;
-      if (is_deliverable_darwin_sig(dsig)) {
-        int lsig = proc::darwin_signal_to_linux(dsig);
-        if (lsig > 0) {
-          struct sigaction sa{};
-          sigemptyset(&sa.sa_mask);
-          if (dsig == 20 /*SIGCHLD*/) {
-            bool autoreap = (new_act.handler == 1) || ((new_act.flags & kDarwinSaNocldwait) != 0);
-            bool caught = (new_act.handler > 1 && new_act.tramp && vm::in_guest(new_act.tramp));
-            g_sigchld_autoreap.store(autoreap, std::memory_order_release);
-            g_sigchld_caught.store(caught, std::memory_order_release);
-            if (autoreap) __atomic_store_n(&g_need_reap_children, 1, __ATOMIC_RELEASE);
-            // Never forward SIG_IGN or SA_NOCLDWAIT on SIGCHLD to Linux: kernel auto-reaping
-            // would bypass ikernel's waitpid cleanup and leak shared Proc table slots.
-            // When SIGCHLD is not caught by the guest (SIG_DFL, SIG_IGN, or SIG_DFL|SA_NOCLDWAIT),
-            // keep Linux SIG_DFL so exiting children never interrupt blocking syscalls (read,
-            // poll, select, pselect, nanosleep, ...) with EINTR; ikernel reaps zombies internally.
-            if (!caught) {
-              sa.sa_handler = SIG_DFL;
-              if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
-              sigaction(lsig, &sa, nullptr);
-            } else {
-              sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
-              sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-              if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
-              if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
-              apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
-              sigaction(lsig, &sa, nullptr);
-            }
-          } else if (new_act.handler == 0 || new_act.handler == 1) {
-            sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : SIG_DFL;
-            sigaction(lsig, &sa, nullptr);
-          } else if (new_act.tramp && vm::in_guest(new_act.tramp)) {
-            // Do not set Linux SA_RESTART: caught signals must interrupt blocking host
-            // syscalls so call_leave delivers the guest handler immediately; eligible
-            // syscalls with guest SA_RESTART are rewound in deliver_pending_guest_signal.
-            sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
-            sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-            if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
-            apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
-            sigaction(lsig, &sa, nullptr);
-          }
-        }
-      }
+      install_host_disposition(dsig, new_act);
     }
   }
 
@@ -2569,6 +2642,165 @@ bool signals_swap_load(const uint8_t* rec, size_t n, char* why, size_t len, Swap
     }
   }
   return true;
+}
+
+// ---- a restored process's threads (swap_in.cpp) -------------------------------------------
+//
+// Each standing thread of the record comes back as a new host thread: thread_prepare, the
+// ThreadHost state and thread-local state as recorded, then a signal to itself whose handler
+// writes the recorded context into the signal frame, every register, FP/SIMD included, so that
+// the kernel's rt_sigreturn puts the thread back where it stood. (entry.S's way in loads only
+// a call's registers, and its fast-svc return half leaves x17 for the branch.)
+
+namespace {
+
+struct Resume {
+  ThreadRec t;
+  TlsRec l;
+  std::string cwd;
+};
+thread_local const Resume* t_resume = nullptr;
+
+void* resume_main(void* arg) {
+  const auto* r = static_cast<const Resume*>(arg);  // the thread's for good: it never returns here
+  ThreadHost* th = thread_prepare();
+  guest_signals_set_mask(th, r->t.guest_sigmask);
+  th->thread_port_key = r->t.thread_port_key;
+  th->reply_port = r->t.reply_port;
+  th->tsd = r->t.tsd;
+  th->pending_sigs = r->t.pending_sigs;
+  th->sigsuspend_restore_mask = r->t.sigsuspend_restore_mask;
+  th->sigsuspend_temp_mask = r->t.sigsuspend_temp_mask;
+  th->has_sigsuspend_restore = r->t.has_sigsuspend_restore;
+  th->on_altstack = r->t.on_altstack;
+  th->can_restart = r->t.can_restart;
+  th->swap_keep_changes = r->t.swap_keep_changes;
+  th->altstack_flags = r->t.altstack_flags;
+  th->swap_wl_knote = r->t.swap_wl_knote;
+  th->swap_wl_token = r->t.swap_wl_token;
+  th->altstack_sp = r->t.altstack_sp;
+  th->altstack_size = r->t.altstack_size;
+  th->restart_pc = r->t.restart_pc;
+  th->restart_x0 = r->t.restart_x0;
+  th->restart_x16 = r->t.restart_x16;
+  th->restart_pstate = r->t.restart_pstate;
+  *static_cast<std::string*>(th->tl_cwd) = r->cwd;
+  *th->tl_assumed_by = r->l.assumed_by;
+  *static_cast<proc::Cred*>(th->tl_cred) = r->l.cred;
+  memcpy(th->tl_iopol, r->l.iopol, sizeof r->l.iopol);
+  if (r->l.worker) *th->tl_worker = threads::worker_adopt(r->l.w);
+  __atomic_store_n(&th->thread_port, r->t.thread_port, __ATOMIC_RELEASE);
+  logf("ikernel: restore: thread %d (was %d, port %#x%s) resumes at pc %#llx sp %#llx lr %#llx x16 %lld x0 %#llx%s",
+       th->host_tid, r->t.host_tid, r->t.thread_port, r->l.worker ? ", a workqueue thread" : "",
+       (unsigned long long)r->t.pc, (unsigned long long)r->t.sp, (unsigned long long)r->t.regs[30],
+       (long long)r->t.regs[16], (unsigned long long)r->t.regs[0], r->t.fast ? " (fast call)" : "");
+  t_resume = r;
+  syscall(SYS_tgkill, getpid(), static_cast<pid_t>(syscall(SYS_gettid)), kResumeSignal);
+  logf("ikernel: restore: thread %d did not resume", th->host_tid);  // (not reached)
+  for (;;) pause();
+}
+
+}  // namespace
+
+// Not through idroid_signal_entry, which puts back the TPIDR_EL0 it found: this handler runs on
+// a host thread in host code and ends by making TPIDR_EL0 the thread's ThreadHost, as guest
+// code has it, for rt_sigreturn (which does not touch it) to return into the guest.
+void resume_entry(int, siginfo_t*, void* ctx) {
+  const Resume* r = t_resume;
+  ThreadHost* th = g_tls_th;
+  if (!r || !th) return;
+  auto* uc = static_cast<ucontext_t*>(ctx);
+  auto& m = uc->uc_mcontext;
+  memcpy(m.regs, r->t.regs, sizeof r->t.regs);
+  m.sp = r->t.sp;
+  m.pc = r->t.pc;
+  m.pstate = (m.pstate & ~0xf0000000ull) | (r->t.pstate & 0xf0000000ull);  // the flags; EL0 as it is
+  if (fpsimd_context* fp = find_fpsimd(m); fp && r->t.has_fp) {
+    memcpy(fp->vregs, r->t.q, sizeof r->t.q);
+    fp->fpsr = r->t.fpsr;
+    fp->fpcr = r->t.fpcr;
+  }
+  t_resume = nullptr;
+  asm volatile("msr tpidr_el0, %0" ::"r"(th) : "memory");
+}
+
+int swap_recreate_threads(const uint8_t* rec, size_t n, int32_t leader_tid, void** here, char* why, size_t len) {
+  *here = nullptr;
+  swaprec::Reader r(rec, n);
+  int32_t nthreads, dormant_n;
+  if (!r.open(swaprec::tag("THRD")) || !r.get(nthreads) || !r.get(dormant_n) || nthreads < 0 ||
+      nthreads > static_cast<int32_t>(std::size(g_live))) {
+    snprintf(why, len, "THRD unreadable");
+    return -1;
+  }
+  std::vector<Resume*> rs;
+  for (int32_t k = 0; k < nthreads; ++k) {
+    auto* x = new Resume;
+    if (!r.get(x->t)) {
+      snprintf(why, len, "THRD thread %d unreadable", k);
+      return -1;
+    }
+    rs.push_back(x);
+  }
+  swaprec::Reader l(rec, n);
+  uint32_t plen;
+  int32_t ntls;
+  char pcwd[path::kMax];
+  if (!l.open(swaprec::tag("TTLS")) || !l.get(plen) || plen >= sizeof pcwd || !l.get(pcwd, plen) || !l.get(ntls) ||
+      ntls != nthreads) {
+    snprintf(why, len, "TTLS unreadable");
+    return -1;
+  }
+  for (int32_t k = 0; k < ntls; ++k) {
+    TlsRec t;
+    if (!l.get(t) || t.cwd_len >= path::kMax) {
+      snprintf(why, len, "TTLS thread %d unreadable", k);
+      return -1;
+    }
+    std::string c(t.cwd_len, '\0');
+    if (!l.get(c.data(), t.cwd_len)) {
+      snprintf(why, len, "TTLS thread %d unreadable", k);
+      return -1;
+    }
+    for (Resume* x : rs)
+      if (x->t.host_tid == t.host_tid) x->l = t, x->cwd = std::move(c);
+  }
+  // The thread that was the process's first (its main thread) resumes on the caller, which is
+  // the restored process's first thread: a process whose first thread has exited reads empty
+  // in /proc/<pid>/maps and smaps, and the caller has no signal stack of the kernel's.
+  Resume* first = nullptr;
+  for (Resume* x : rs)
+    if (x->t.host_tid == leader_tid) first = x;
+  if (!first && !rs.empty()) first = rs[0];
+  *here = first;
+  int made = first ? 1 : 0;
+  for (Resume* x : rs) {
+    if (x == first) continue;
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (create_host_thread(&t, &attr, resume_main, x) == 0) ++made;
+    pthread_attr_destroy(&attr);
+  }
+  return made;
+}
+
+// A restore child, before any thread starts: the thread table is launchd's process's, whose
+// threads are not here (cleared later, it lost a workqueue thread a resumed helper had started).
+void swap_forget_threads() {
+  for (auto& slot : g_live) slot.store(nullptr, std::memory_order_relaxed);
+}
+
+void swap_resume_here(void* first) {
+  resume_main(first);
+  __builtin_unreachable();
+}
+
+// The host side of every guest disposition, as a restored process's record has them.
+void swap_reinstall_dispositions() {
+  SigActHold hold;
+  for (int dsig = 1; dsig <= 31; ++dsig) install_host_disposition(dsig, g_guest_actions[dsig]);
 }
 
 }  // namespace idroid

@@ -114,6 +114,14 @@ final class LogShare {
      * one process at a time has the swapper to itself. Returns how many processes it reached.
      */
     static int swapDrill(String only) {
+        return signalNamed(only, 62);
+    }
+
+    /**
+     * Sends `sig` to the libikernel.so processes whose name contains `only` (every one when it
+     * is null or empty): 62 a swap drill, 60 a real swap out (process swapping, phase 3).
+     */
+    static int signalNamed(String only, int sig) {
         int n = 0;
         for (int pid : ikernelPids()) {
             if (only != null && !only.isEmpty()) {
@@ -127,10 +135,10 @@ final class LogShare {
                 }
                 if (!comm.contains(only)) continue;
             }
-            try { android.system.Os.kill(pid, 62); n++; }
+            try { android.system.Os.kill(pid, sig); n++; }
             catch (android.system.ErrnoException ignored) { }
         }
-        android.util.Log.i("idroid", "swap drill sent to " + n + " processes" + (only == null ? "" : " named *" + only + "*"));
+        android.util.Log.i("idroid", "signal " + sig + " sent to " + n + " processes" + (only == null ? "" : " named *" + only + "*"));
         return n;
     }
 

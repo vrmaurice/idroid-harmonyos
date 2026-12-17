@@ -270,6 +270,7 @@ final class DevLink {
                     else if (cmd.equals("probe")) Probe.run(a.getApplicationContext());
                     else if (cmd.equals("drill")) LogShare.swapDrill(null);
                     else if (cmd.startsWith("drill ")) LogShare.swapDrill(cmd.substring(6).trim());
+                    else if (cmd.startsWith("swap ")) LogShare.signalNamed(cmd.substring(5).trim(), 60);
                     long now = android.os.SystemClock.uptimeMillis();
                     if (now - lastLive >= 20_000) {
                         lastLive = now;

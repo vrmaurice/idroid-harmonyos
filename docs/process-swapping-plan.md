@@ -400,6 +400,35 @@ Steps, each tested on the phone (or emulator) before the next:
    budget would shed at that moment.
 3. **Real swap:** the original exits silently and the restored process resumes. Test: swap a
    quiet daemon out and back in on request, then check that it keeps answering.
+   *Written (`devlink.py swap --only NAME`, signal 60):* the same handover; launchd's process
+   answers "held", the process checks its memory once more (a change since the snapshot keeps
+   it running), marks its `Proc` swapped (`host_pid` 0, not exited, task and ports kept) and
+   exits silently. The swapper reaps the old host process and holds everything; after 10 s
+   (until there are wake triggers) it claims a place and forks a restore child, which loads as
+   in a dry run, then takes the `Proc` slot (`swap_become`), sets the host side of the guest
+   dispositions again, starts the helper threads the record names (`swap_resume` in kevent,
+   ipc, battery, wifi and the workqueue, and the drill thread), and recreates each standing
+   thread: `thread_prepare`, its state, and a signal to itself whose handler writes the saved
+   registers into the frame for `rt_sigreturn`. The main thread resumes on the restore child's
+   own thread. A failed restore ends the process as killed (`swap_lost`).
+   What a swapped process changes elsewhere: the budget and `wait4` skip it, `kill` to it is
+   dropped (until wake triggers), memobj's collector frees nothing while one is out, and a
+   swapped-in process gets a new process's grace from the budget.
+   Found on the phone:
+   - smaps showed no private pages for file mappings with changed ones (distnoted: 69 pages
+     in 9 mappings, among them libpthread's workloop-function pointer): every page of a
+     private file mapping is compared with the file;
+   - an epoll descriptor passed to another process is no epoll there (`epoll_wait`: EINVAL):
+     a restored process makes it again at the same number and registers every armed knote;
+   - with its first thread gone a process's `/proc/<pid>/maps` reads empty (Linux), hence the
+     main thread on the restore child's thread;
+   - idle workqueue threads are not recreated but kept as orphans that the next request starts
+     with REUSE (libpthread knows them; new workers left one more stack behind each swap);
+   - a snapshot's own memfds are not the process's descriptors.
+   *Result:* distnoted swapped out and back four times in a row; after each it answered a
+   drill (its threads froze), and a dry run of a restored copy passed every check. tccd (3
+   threads), keybagd and notifyd (336 regions) came back the same way. Swap-in takes 85–210
+   ms. Not done: wake triggers (phase 4) and signals to a swapped process.
 
 ## Risks
 
