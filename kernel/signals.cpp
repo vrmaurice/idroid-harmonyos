@@ -610,9 +610,7 @@ bool dormant(const ucontext_t* in) {
 
 std::atomic<uint32_t> g_drill_req{0};
 std::atomic<bool> g_swap_for_real{false};  // the next drill swaps the process out (kSwapOutSignal)
-// How long a swapped-out process stays out: until there are wake triggers (phase 4), a swap
-// brings it back after this.
-constexpr uint32_t kSwapHoldMs = 10000;
+
 pid_t g_drill_pid = 0;
 
 void* drill_main(void*) {
@@ -651,7 +649,7 @@ void* drill_main(void*) {
           logf("ikernel: swap dry run: pid %d (%s): no record: %s", proc::self_pid(), g_exe_path, why);
         } else if (for_real) {
           // Phase 3, step 3: a real swap. Returns only where the process stays.
-          swapin::swap_out(img, record, kSwapHoldMs, text, sizeof text);
+          swapin::swap_out(img, record, text, sizeof text);
           logf("ikernel: swap out: pid %d (%s): stays: %s", proc::self_pid(), g_exe_path, text);
         } else {
           const long long d0 = mono_ns();
@@ -669,12 +667,15 @@ void* drill_main(void*) {
            "returned), holding 2 s",
            proc::self_pid(), g_exe_path, r.threads, r.took_ns / 1000000, r.rewound, r.dormant, r.returned);
       struct timespec hold = {2, 0};
-      nanosleep(&hold, nullptr);
+      if (!for_real) nanosleep(&hold, nullptr);  // a swap that stays thaws at once
     } else {
       logf("ikernel: swap drill: pid %d (%s): no freeze in %lld ms: thread %d is in %s %lld (of %d threads)",
            proc::self_pid(), g_exe_path, r.took_ns / 1000000, r.blocker_tid, r.blocker_call ? "call" : "guest code",
            r.blocker_call, r.threads);
     }
+    // Asked to swap out and still here (no freeze, not eligible, memory changed): the budget
+    // kills it instead for a while.
+    if (for_real) proc::swap_note_refused();
     const long long t0 = mono_ns();
     thaw_threads();
     if (r.ok) logf("ikernel: swap drill: pid %d: thawed in %lld us", proc::self_pid(), (mono_ns() - t0) / 1000);

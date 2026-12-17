@@ -34,6 +34,13 @@ void notify_fileport_drop(int task);
 int32_t pid_of_task(int t);
 int task_create_for_spawn(int32_t pid, int parent_task);
 void become_task(int task);
+// Process swapping (swap_in.cpp): a task whose process is swapped out, whether something has
+// wanted it since (a message, a signal), and its earliest armed mk_timer (mach absolute time,
+// UINT64_MAX: none).
+void task_set_swapped(int t, bool on);
+bool task_take_wanted(int t);
+void task_set_wanted(int t);
+uint64_t task_next_timer(int t);
 // A late reaper must not destroy another process that reused the slot.
 void task_destroy(int task, int32_t pid);
 // A send right to task t's task port, inserted into this task's space; with a pid, only

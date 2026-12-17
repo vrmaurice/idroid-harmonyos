@@ -313,8 +313,14 @@ void collect() {
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
   // A swapped-out process (swap_in.cpp) maps its files again from their paths when it comes
-  // back, and no host process maps them meanwhile: nothing is freed while one is out.
-  bool complete = !proc::any_swapped();
+  // back, and no host process maps them meanwhile: its Proc names them.
+  bool complete = true;
+  {
+    int32_t ids[proc::kMaxProcs];
+    const int k = proc::swapped_mem(ids, proc::kMaxProcs);
+    for (int i = 0; i < k; ++i)
+      if (ids[i] > 0 && ids[i] < kEntries) mapped[ids[i]] = true;
+  }
   for (int k = 0; k < n && complete; ++k) {
     char p[64];
     snprintf(p, sizeof p, "/proc/%d/maps", pids[k]);

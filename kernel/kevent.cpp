@@ -2241,6 +2241,26 @@ bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
   return kevent_load(rec, n, why, len);
 }
 
+// The earliest EVFILT_TIMER deadline, in ms from now (-1: none): when a swapped-out process
+// must be back.
+long long ms_to_next_timer() {
+  KevHold h;
+  uint64_t next = UINT64_MAX;
+  for (int t = 0; t < g_ntimer_knotes; ++t) {
+    const Knote& k = g_knotes[g_timer_knotes[t]];
+    if (k.used && k.kev.filter == EVFILT_TIMER && k.deadline && k.deadline < next) next = k.deadline;
+  }
+  if (next == UINT64_MAX) return -1;
+  const uint64_t now = commpage::absolute_time();
+  return next > now ? static_cast<long long>(abs_to_ns(next - now) / 1000000) : 0;
+}
+
+long long abs_to_ms_from_now(uint64_t at) {
+  if (at == UINT64_MAX) return -1;
+  const uint64_t now = commpage::absolute_time();
+  return at > now ? static_cast<long long>(abs_to_ns(at - now) / 1000000) : 0;
+}
+
 // A restored process: its threads again, on the epoll descriptor it was handed back.
 void swap_resume() {
   if (!g_threads_started) return;

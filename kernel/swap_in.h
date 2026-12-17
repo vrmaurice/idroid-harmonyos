@@ -24,10 +24,13 @@ void after_fork(bool child);
 bool dry_run(const swapout::Image& img, const std::vector<uint8_t>& record, char* text, size_t len);
 
 // A real swap (the same handover): launchd's process holds everything, this process exits
-// silently and a restore child takes its place after hold_ms. Returns only where the process
-// stays (with `text` saying why).
-bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, uint32_t hold_ms, char* text,
-              size_t len);
+// silently, and a restore child takes its place when something wants it (a message, a signal,
+// readable data, its next timer). Returns only where the process stays (`text` says why).
+bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, char* text, size_t len);
+// Whether there is a swapper (launchd's process started one), and a nudge for it: something a
+// swapped-out process waits for has happened.
+bool available();
+void wake_swapper();
 
 // The process's record for a swap: every module's section, the guest-signal sections and the
 // memory table. False (with `why`) where a module cannot be swapped.

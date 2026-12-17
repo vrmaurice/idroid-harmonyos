@@ -134,6 +134,10 @@ struct Proc {
   bool swap_keep;  // being swapped (swap_in.cpp): the budget never sheds it meanwhile
   bool swapped;    // swapped out (swap_in.cpp): no host process (host_pid 0), not exited; its
                    // task and ports stay, and launchd's process holds what it needs to come back
+  uint64_t swap_sigs;      // host signals sent to it while swapped out, raised when it is back
+  int32_t swap_mem[kSwapMem];  // swapped out: the memobj entries it maps (mem-<id>), which
+  int32_t nswap_mem;           // memobj's collector counts as mapped meanwhile
+  int64_t swap_refused_ns; // when it last stayed after a swap-out request (the budget then kills)
 };
 
 // One program the process budget has shed (by path hash), kept in the arena so every host
@@ -891,6 +895,41 @@ int count_live_procs(int* shedding = nullptr) {
 // When nothing can be shed the spawn is deferred (EAGAIN) and launchd tries it again later.
 // `for_boot_path`: the spawn is one SpringBoard or backboardd waits for, which may take the slot
 // of any process not serving them, busy or not (past its grace).
+// The swapper thread makes room for a swap-in by killing only: a swap-out needs that very
+// thread to take the handover.
+thread_local bool t_no_swap_shed = false;
+constexpr int64_t kSwapRefusedNs = 300000000000LL;  // a process that stayed is killed for 5 min
+
+// The budget's first choice: a child of launchd swaps out instead of dying (swap_in.cpp). The
+// process decides whether it can; waits up to 1.5 s for it to be out.
+bool try_swap_out(int slot, int32_t pid, int32_t host) {
+  if (t_no_swap_shed || !swapin::available()) return false;
+  const int64_t now = steady_now_ns();
+  {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[slot];
+    if (!p.used || p.pid != pid || p.host_pid != host || p.ppid != 1) return false;
+    if (p.swap_refused_ns && now - p.swap_refused_ns < kSwapRefusedNs) return false;
+    // Still starting up: it would be wanted back at once (killed, launchd starts it on demand).
+    if (p.start_steady_ns > 0 && now - p.start_steady_ns < 15000000000LL) return false;
+    p.swap_refused_ns = 0;
+  }
+  if (::kill(host, kSwapOutSignal) != 0) return false;
+  for (int waited = 0; waited < 1500; waited += 20) {
+    usleep(20000);
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[slot];
+    if (!p.used || p.pid != pid) return false;
+    if (p.swapped) return true;
+    if (p.swap_refused_ns) return false;  // it stays: killed now
+  }
+  shm::Hold h(g->lock);
+  Proc& p = g->procs[slot];
+  if (p.used && p.pid == pid && p.swapped) return true;
+  if (p.used && p.pid == pid) p.swap_refused_ns = steady_now_ns();
+  return false;
+}
+
 int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool for_boot_path = false) {
   if (!g || g->max_procs <= 0) return 0;
   const int64_t now = steady_now_ns();
@@ -936,7 +975,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k) {
       const Proc& p = g->procs[k];
-      if (!p.used || p.exited) continue;
+      if (!p.used || p.exited || p.swapped) continue;  // a swapped-out process has no host process
       ++live;
       if (p.budget_shed_ns != 0) {
         ++shedding;
@@ -1152,6 +1191,17 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       rec->at_ns = now;
       rec->strikes = strikes;
       p.budget_shed_ns = now;
+    }
+    if (try_swap_out(v.slot, v.pid, v.host)) {
+      {
+        shm::Hold h(g->lock);
+        Proc& p = g->procs[v.slot];
+        if (p.used && p.pid == v.pid) p.budget_shed_ns = 0;  // out, not dying
+      }
+      ++killed;
+      logf("ikernel: proc-budget: swapped out pid %d (%s, tier %d, age %lld s) [live %d, target %d, cap %d]", v.pid,
+           v.path, v.tier, static_cast<long long>(age_ns / 1000000000LL), live, target_live, g->max_procs);
+      continue;
     }
     if (::kill(v.host, SIGKILL) != 0) {
       shm::Hold h(g->lock);
@@ -2482,9 +2532,23 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     return trap::Sys::ok();
   }
   if (hpid <= 0) {
-    // Swapped out (swap_in.cpp): no host process to signal. Delivering it means swapping the
-    // process in first, which is not done yet: it is dropped.
-    logf("ikernel: kill(%d, %d): the process is swapped out; dropped", gpid, static_cast<int>(a[1]));
+    // Swapped out (swap_in.cpp): SIGKILL ends it where it is; any other signal waits in its
+    // Proc and brings it back, which raises it again.
+    if (sig == SIGKILL) {
+      swap_lost(gpid);
+      logf("ikernel: kill(%d, SIGKILL): swapped out; ended there", gpid);
+      return trap::Sys::ok();
+    }
+    int task = -1;
+    {
+      shm::Hold h(g->lock);
+      Proc* p = by_pid(gpid);
+      if (p && p->swapped && sig > 0 && sig <= 64) {
+        p->swap_sigs |= 1ull << (sig - 1);
+        task = p->task;
+      }
+    }
+    if (task >= 0) ipc::task_set_wanted(task);
     return trap::Sys::ok();
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
@@ -2611,7 +2675,10 @@ bool take_restore_place(int32_t keep_pid) {
   };
   mark(true);
   bool took = false;
-  if (shed_for_proc_budget(g->max_procs, true, true) > 0) {
+  t_no_swap_shed = true;
+  const int shed = shed_for_proc_budget(g->max_procs, true, true);
+  t_no_swap_shed = false;
+  if (shed > 0) {
     for (int waited = 0; waited < 2000 && !took; waited += 50) {
       if (self().pid == 1) poll_children_status();
       took = room();
@@ -2635,19 +2702,31 @@ void give_restore_place() {
 
 // The swapping process, just before it exits: it has no host process from now on. Its old host
 // process is then no guest process to launchd's waits and to the budget.
-void swap_mark_out() {
+void swap_mark_out(const int32_t* mem, int nmem) {
   shm::Hold h(g->lock);
   Proc& p = self();
+  p.nswap_mem = std::min(nmem, kSwapMem);
+  for (int k = 0; k < p.nswap_mem; ++k) p.swap_mem[k] = mem[k];
   p.swapped = true;
   p.swap_keep = false;
   if (p.image.host_pid == p.host_pid) p.image.host_pid = -1;
   p.host_pid = 0;
+  p.swap_sigs = 0;
+  ipc::task_set_swapped(p.task, true);
+}
+
+// The swapping process stays (refused, no freeze, memory changed): the budget kills it instead
+// for a while rather than asking again.
+void swap_note_refused() {
+  shm::Hold h(g->lock);
+  self().swap_refused_ns = steady_now_ns();
 }
 
 // A restore child becomes process `pid`: its slot, its host pid; the place in the budget it
 // took as a restore child is now the process's own. Returns its task (-1: not swapped out).
-int swap_become(int32_t pid) {
+int swap_become(int32_t pid, uint64_t* sigs) {
   int slot = -1, task = -1;
+  *sigs = 0;
   {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k) {
@@ -2656,6 +2735,8 @@ int swap_become(int32_t pid) {
         slot = k;
         task = p.task;
         p.host_pid = getpid();
+        *sigs = p.swap_sigs;
+        p.swap_sigs = 0;
         if (p.image.host_pid == -1 && p.image.fd >= 0) p.image.host_pid = getpid();  // (same descriptor number)
         p.swapped = false;
         // Brought back because it is wanted: the budget gives it the grace of a new process.
@@ -2667,6 +2748,7 @@ int swap_become(int32_t pid) {
     }
   }
   if (slot < 0) return -1;
+  ipc::task_set_swapped(task, false);
   g_self = slot;
   char comm[sizeof g->procs[slot].comm];
   {
@@ -2696,6 +2778,15 @@ void swap_lost(int32_t pid) {
   }
   if (task >= 0) ipc::task_destroy(task, pid);
   shm::wake_all(&g->events);
+}
+
+int swapped_mem(int32_t* out, int cap) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (const auto& p : g->procs)
+    if (p.used && p.swapped && !p.exited)
+      for (int k = 0; k < p.nswap_mem && n < cap; ++k) out[n++] = p.swap_mem[k];
+  return n;
 }
 
 bool any_swapped() {

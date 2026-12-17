@@ -30,6 +30,10 @@ void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // In a new process: no knotes, kqueues or helper threads.
 void reset_after_fork();
+// Process swapping: when this process's next EVFILT_TIMER fires (ms from now, -1: none), and a
+// mach absolute time as ms from now (-1 for UINT64_MAX).
+long long ms_to_next_timer();
+long long abs_to_ms_from_now(uint64_t at);
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
 
 // Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`

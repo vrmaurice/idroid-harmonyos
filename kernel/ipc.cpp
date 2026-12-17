@@ -4,6 +4,7 @@
 #include "swap_record.h"
 #include "census.h"
 #include "ipc.h"
+#include "swap_in.h"
 
 #include <cstdlib>
 #include <pthread.h>
@@ -184,6 +185,9 @@ struct Task {
   // would have been swapped in again (the swap census reports them).
   int64_t first_in_ns, last_in_ns;
   uint32_t msgs_in, gaps_2s, gaps_10s, gaps_30s;
+  // Its process is swapped out (swap_in.cpp): a message that arrives sets `wanted` and wakes
+  // the swapper, which brings the process back.
+  std::atomic<uint8_t> swapped, wanted;
 };
 
 // Registry entries that have one port each (an iPhone's registry has a few thousand).
@@ -761,6 +765,8 @@ void enqueue(uint32_t id, Msg* m) {
     }
     tk.last_in_ns = now;
     ++tk.msgs_in;
+    if (tk.swapped.load(std::memory_order_acquire) && !tk.wanted.exchange(1, std::memory_order_acq_rel))
+      swapin::wake_swapper();
   }
   ILOG(kTrap, "  enqueue id %u -> port %u (recv task %d, hook task %d, in %u sets, queued %u)", m->id, id,
        p.recv_task, p.hook_task, p.nsets, p.count);
@@ -1759,6 +1765,32 @@ void become_task(int t) {
   g_watch_started = false;
   g_ntimers = 0;
   g_timers_all = false;
+}
+
+void task_set_swapped(int t, bool on) {
+  if (t < 0 || t >= static_cast<int>(kMaxTasks)) return;
+  g->tasks[t].wanted.store(0, std::memory_order_relaxed);
+  g->tasks[t].swapped.store(on ? 1 : 0, std::memory_order_release);
+}
+
+bool task_take_wanted(int t) {
+  if (t < 0 || t >= static_cast<int>(kMaxTasks)) return false;
+  return g->tasks[t].wanted.exchange(0, std::memory_order_acq_rel) != 0;
+}
+
+void task_set_wanted(int t) {
+  if (t < 0 || t >= static_cast<int>(kMaxTasks)) return;
+  if (!g->tasks[t].wanted.exchange(1, std::memory_order_acq_rel)) swapin::wake_swapper();
+}
+
+uint64_t task_next_timer(int t) {
+  IpcHold h;
+  uint64_t next = UINT64_MAX;
+  for (uint32_t id = 1; id < g->port_hi; ++id) {
+    const Port& p = g->ports[id];
+    if (p.used && p.kind == Kind::kTimer && p.recv_task == t && p.armed && p.deadline < next) next = p.deadline;
+  }
+  return next;
 }
 
 void task_destroy(int t, int32_t pid) {

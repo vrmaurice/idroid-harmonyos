@@ -227,6 +227,7 @@ bool take(Image& img, char* why, size_t why_len) {
         const uint64_t fsize = fstat(f, &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
         for (uint64_t i = 0; i < n; ++i) {
           const uint64_t at = m.offset + i * ps;
+          if (at >= fsize) break;  // past the end of the file: touching it raises SIGBUS
           const ssize_t got = at < fsize ? pread(f, file_page.data(), ps, static_cast<off_t>(at)) : 0;
           if (got < static_cast<ssize_t>(ps)) memset(file_page.data() + std::max<ssize_t>(got, 0), 0, ps - std::max<ssize_t>(got, 0));
           if (memcmp(page_at(i), file_page.data(), ps) != 0) pages.push_back(static_cast<uint32_t>(i));

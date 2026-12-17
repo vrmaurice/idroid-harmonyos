@@ -20,8 +20,12 @@ void init_first(int32_t pid);
 void set_max_procs(int n);
 int32_t self_pid();
 pid_t fork_for_restore();
-void swap_mark_out();
-int swap_become(int32_t pid);
+inline constexpr int kSwapMem = 32;  // memobj entries a swapped-out process may map
+void swap_mark_out(const int32_t* mem, int nmem);
+int swapped_mem(int32_t* out, int cap);
+void swap_note_refused();
+// `sigs`: host signals sent to it while it was out (bit n-1 for signal n), to raise again.
+int swap_become(int32_t pid, uint64_t* sigs);
 void swap_lost(int32_t pid);
 int swapped_task(int32_t pid);
 bool any_swapped();

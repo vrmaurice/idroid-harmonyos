@@ -430,6 +430,33 @@ Steps, each tested on the phone (or emulator) before the next:
    threads), keybagd and notifyd (336 regions) came back the same way. Swap-in takes 85–210
    ms. Not done: wake triggers (phase 4) and signals to a swapped process.
 
+## Phase 4 (2026-12-17)
+
+*Written:*
+- **Triggers.** A message to a port whose receiving task is swapped out sets the task's
+  `wanted` flag (in the arena) and wakes the swapper futex. A signal sent to a swapped process
+  is kept in its `Proc` (`swap_sigs`), sets `wanted`, and is raised again once it is back;
+  SIGKILL ends it where it is (`swap_lost`). The swapping process sends its next EVFILT_TIMER
+  in the hello and the swapper reads its next armed mk_timer from the port table: the earlier
+  is when it comes back at the latest. The swapper epolls the held sockets and pipes: data on
+  one wants it back. `task_for_pid` and memory access to a swapped task are not triggers yet.
+- **Refusals.** A process whose next timer is within 10 s stays (it would be back at once), so
+  does one mapping more than 32 memobj entries. A process that stays is killed by the budget
+  for the next 5 minutes instead of being asked again.
+- **The budget.** `shed_for_proc_budget` first asks a victim to swap out (a child of launchd,
+  at least 15 s old: younger ones are still starting up) and waits up to 1.5 s; one that stays
+  is killed as before. The swapper's own room-making kills only, since a swap-out needs that
+  very thread. The budget no longer counts swapped processes as live.
+- **memobj.** A swapped process's `Proc` names the memobj entries it maps; the collector counts
+  them as mapped.
+
+*Result on the phone (VDE-AL10, 7 minutes from a fresh start):* Home Screen up as before; 33
+budget swap-outs, 29 swapped back in on demand (a message), none failed; 222 kills, 197 of
+them processes younger than 15 s (boot churn the budget kills during their grace, which a swap
+would not help). Of processes older than 15 s, 33 were swapped and 25 killed. No host faults,
+no guest crashes. A tap on the Settings icon did not open the app (no app process started),
+not looked into: the touch path, not swapping.
+
 ## Risks
 
 - **Coverage.** If many idle daemons sit in calls that can't restart (`kevent_id`

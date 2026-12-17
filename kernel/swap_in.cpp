@@ -18,6 +18,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <climits>
+#include <sys/epoll.h>
 #include <sys/prctl.h>
 #include <sys/uio.h>
 #include <sys/socket.h>
@@ -95,8 +97,9 @@ struct Hello {
   int32_t pid, host_pid;
   uint32_t nfds, nmemfds;  // nmemfds: the memory memfds, then one more: the record
   uint8_t dry;
-  uint32_t hold_ms;  // a real swap: how long launchd's process keeps it out (until there are wake triggers)
+  uint32_t wake_ms;  // a real swap: its next EVFILT_TIMER, in ms (kNoWake: none)
 };
+constexpr uint32_t kNoWake = UINT32_MAX;
 
 struct FdInfo {
   int32_t num;
@@ -271,8 +274,12 @@ std::string where_differs(uint32_t tag, const std::vector<uint8_t>& a, const std
 
 struct Session {
   Hello h;
-  long long due = 0;  // held: when it comes back
+  long long due = 0;  // held: when it comes back at the latest (its next timer; LLONG_MAX: none)
   int tries = 0;      // held: attempts that found no place in the budget
+  int task = -1;      // held: its task, whose `wanted` flag a message or a signal sets
+  bool want = false;  // held: wanted now
+  long long out_at = 0;
+  long long retry_at = 0;  // held, no place: when to try again
   int pair = -1;
   std::vector<FdInfo> infos;
   std::vector<int> fds;     // the process's descriptors, as received
@@ -517,7 +524,8 @@ bool map_memory(const swapout::Image& img, const std::vector<int>& memfds, char*
          t_load - t_mem, mono_ms() - t_load);
 
   // A real swap: this process becomes the swapped one and goes on where it stood.
-  if (proc::swap_become(s.h.pid) < 0) quit("restore: pid %d is not swapped out", s.h.pid);
+  uint64_t sigs = 0;
+  if (proc::swap_become(s.h.pid, &sigs) < 0) quit("restore: pid %d is not swapped out", s.h.pid);
   for (int fd : s.memfds) close(fd);  // (their mappings keep them)
   swap_reinstall_dispositions();
   kevent::swap_resume();
@@ -529,6 +537,9 @@ bool map_memory(const swapout::Image& img, const std::vector<int>& memfds, char*
   void* here = nullptr;
   const int made = swap_recreate_threads(rec, nrec, s.h.host_pid, &here, why, sizeof why);
   if (made < 0) quit("restore: threads: %s", why);  // (the swapper then ends it)
+  // Signals sent while it was out: pending for its threads, as sent.
+  for (int n = 1; n <= 64; ++n)
+    if (sigs & (1ull << (n - 1))) kill(getpid(), n);
   {
     // Whether this process can read its own memory through the host (sysctl and memobj do).
     uint64_t probe = 0x5a5a, back = 0;
@@ -589,8 +600,14 @@ void close_session(Session& s) {
   s.pair = -1;
 }
 
-// Swapped-out processes, with all they need to come back.
+// Swapped-out processes, with all they need to come back, and an epoll over their sockets.
 std::vector<Session*> g_held;
+int g_held_ep = -1;
+
+void unwatch(Session& s) {
+  if (g_held_ep < 0) return;
+  for (int fd : s.fds) epoll_ctl(g_held_ep, EPOLL_CTL_DEL, fd, nullptr);
+}
 
 // A real swap: the process has handed everything over. It checks its memory once more and,
 // unchanged, marks itself swapped out and exits; or it stays (then it is not swapped out).
@@ -616,9 +633,30 @@ void hold(Session* s) {
   }
   close(s->pair);
   s->pair = -1;
-  s->due = mono_ms() + s->h.hold_ms;
-  logf("ikernel: swapper: pid %d swapped out (host %d gone): holding %zu descriptors and %zu memfds, back in %u ms",
-       s->h.pid, s->h.host_pid, s->fds.size(), s->memfds.size(), s->h.hold_ms);
+  s->task = proc::swapped_task(s->h.pid);
+  s->out_at = mono_ms();
+  long long wake = s->h.wake_ms == kNoWake ? -1 : static_cast<long long>(s->h.wake_ms);
+  const long long mk = kevent::abs_to_ms_from_now(ipc::task_next_timer(s->task));
+  if (mk >= 0 && (wake < 0 || mk < wake)) wake = mk;
+  s->due = wake < 0 ? LLONG_MAX : s->out_at + wake;
+  // Its sockets and pipes: data arriving at one (a client connecting, a datagram) wants it back.
+  int watched = 0;
+  if (g_held_ep < 0) g_held_ep = epoll_create1(EPOLL_CLOEXEC);
+  for (size_t i = 0; i < s->infos.size() && g_held_ep >= 0; ++i) {
+    if (!S_ISSOCK(s->infos[i].mode) && !S_ISFIFO(s->infos[i].mode)) continue;
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.ptr = s;
+    watched += epoll_ctl(g_held_ep, EPOLL_CTL_ADD, s->fds[i], &ev) == 0;
+  }
+  if (wake < 0)
+    logf("ikernel: swapper: pid %d swapped out (host %d gone): holding %zu descriptors (%d watched) and %zu memfds; "
+         "no timer",
+         s->h.pid, s->h.host_pid, s->fds.size(), watched, s->memfds.size());
+  else
+    logf("ikernel: swapper: pid %d swapped out (host %d gone): holding %zu descriptors (%d watched) and %zu memfds; "
+         "its next timer in %lld ms",
+         s->h.pid, s->h.host_pid, s->fds.size(), watched, s->memfds.size(), wake);
   g_held.push_back(s);
 }
 
@@ -627,13 +665,13 @@ bool bring_back(Session& s) {
   const long long t0 = mono_ms();
   if (!proc::take_restore_place(s.h.pid)) {
     if (++s.tries == 1) logf("ikernel: swapper: pid %d waits for a place in the process budget", s.h.pid);
-    s.due = t0 + 1000;
+    s.retry_at = t0 + 1000;
     return false;
   }
   int ans[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ans) != 0) {
     proc::give_restore_place();
-    s.due = t0 + 1000;
+    s.retry_at = t0 + 1000;
     return false;
   }
   const pid_t child = proc::fork_for_restore();
@@ -669,13 +707,40 @@ bool bring_back(Session& s) {
 }
 
 void bring_back_due() {
+  if (g_held_ep >= 0 && !g_held.empty()) {
+    epoll_event evs[16];
+    const int n = epoll_wait(g_held_ep, evs, 16, 0);
+    for (int k = 0; k < n; ++k) {
+      auto* s = static_cast<Session*>(evs[k].data.ptr);
+      if (std::find(g_held.begin(), g_held.end(), s) == g_held.end()) continue;
+      if (!s->want) logf("ikernel: swapper: pid %d is wanted (a descriptor is readable)", s->h.pid);
+      s->want = true;
+    }
+  }
   const long long now = mono_ms();
   for (size_t i = 0; i < g_held.size();) {
     Session* s = g_held[i];
-    if (s->due > now || !bring_back(*s)) {
+    if (proc::swapped_task(s->h.pid) < 0) {  // ended while out (SIGKILL)
+      logf("ikernel: swapper: pid %d ended while swapped out (%lld s)", s->h.pid, (now - s->out_at) / 1000);
+      unwatch(*s);
+      close_session(*s);
+      delete s;
+      g_held.erase(g_held.begin() + static_cast<long>(i));
+      continue;
+    }
+    if (!s->want && ipc::task_take_wanted(s->task)) {
+      logf("ikernel: swapper: pid %d is wanted (a message or a signal)", s->h.pid);
+      s->want = true;
+    }
+    if (!s->want && now >= s->due) {
+      logf("ikernel: swapper: pid %d: its timer is due", s->h.pid);
+      s->want = true;
+    }
+    if (!s->want || now < s->retry_at || !bring_back(*s)) {
       ++i;
       continue;
     }
+    unwatch(*s);
     close_session(*s);
     delete s;
     g_held.erase(g_held.begin() + static_cast<long>(i));
@@ -700,8 +765,11 @@ void* swapper_main(void*) {
         }
       }
       if (!have) {
-        long long wait_ms = 1000;
-        for (const Session* held : g_held) wait_ms = std::min(wait_ms, std::max(10LL, held->due - mono_ms()));
+        // Held processes: their timers, and every 200 ms their sockets and `wanted` flags (a
+        // message also wakes this futex at once).
+        long long wait_ms = g_held.empty() ? 1000 : 200;
+        for (const Session* held : g_held)
+          if (held->due != LLONG_MAX) wait_ms = std::min(wait_ms, std::max(10LL, held->due - mono_ms()));
         const timespec ts = {static_cast<time_t>(wait_ms / 1000), static_cast<long>(wait_ms % 1000) * 1000000};
         futex_shared(&g_rv->seq, FUTEX_WAIT, seen, &ts);
         continue;
@@ -787,6 +855,14 @@ void init() {
 
 void after_fork(bool) {}
 
+bool available() { return g_rv != nullptr; }
+
+void wake_swapper() {
+  if (!g_rv) return;
+  g_rv->seq.fetch_add(1, std::memory_order_release);
+  futex_shared(&g_rv->seq, FUTEX_WAKE, 1, nullptr);
+}
+
 bool build_record(const swapout::Image& img, std::vector<uint8_t>& out, char* why, size_t len) {
   swaprec::Writer w;
   for (const Half& m : kHalves)
@@ -798,8 +874,22 @@ bool build_record(const swapout::Image& img, std::vector<uint8_t>& out, char* wh
 }
 
 namespace {
-bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, uint32_t hold_ms, char* text,
-               size_t len) {
+// The memobj entries (mem-<id> files) its shared regions map.
+std::vector<int32_t> memobj_ids(const swapout::Image& img) {
+  std::vector<int32_t> ids;
+  for (const swapout::Region& r : img.table) {
+    if (r.kind != swapout::Kind::kShared || r.path < 0) continue;
+    const std::string& path = img.paths[static_cast<size_t>(r.path)];
+    const size_t at = path.rfind("/mem-");
+    if (at == std::string::npos) continue;
+    const int id = atoi(path.c_str() + at + 5);
+    if (id > 0 && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+  }
+  return ids;
+}
+
+bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, bool dry, uint32_t wake_ms,
+               char* text, size_t len) {
   if (!g_rv) {
     snprintf(text, len, "no swapper");
     return false;
@@ -880,7 +970,7 @@ bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, ui
   set_timeout(mine, SO_RCVTIMEO, 3);
   set_timeout(mine, SO_SNDTIMEO, 5);
   Hello h{kMagic, proc::self_pid(), getpid(), static_cast<uint32_t>(fds.size()),
-          static_cast<uint32_t>(img.memfds.size()), static_cast<uint8_t>(hold_ms == 0), hold_ms};
+          static_cast<uint32_t>(img.memfds.size()), static_cast<uint8_t>(dry), wake_ms};
   if (!send_fds(mine, &h, sizeof h, nullptr, 0)) {
     snprintf(text, len, "no hello (errno %d)", errno);
     return false;
@@ -962,7 +1052,8 @@ bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, ui
     return false;
   }
   text[std::min<size_t>(static_cast<size_t>(r), len - 1)] = 0;
-  if (hold_ms == 0) return true;
+  if (dry) return true;
+  std::vector<int32_t> mem = memobj_ids(img);
   // A real swap: launchd's process holds everything. A frozen thread counted as idle may still
   // have taken a message or a work item since the snapshot: the memory is checked once more.
   if (strcmp(text, "held") != 0) return false;
@@ -983,8 +1074,8 @@ bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, ui
     logf("ikernel: swap out: pid %d: anonymous regions:%s", proc::self_pid(), anon.c_str());
     logf("ikernel: swap out: pid %d: descriptors:%s", proc::self_pid(), fd_names(fds).c_str());
   }
-  logf("ikernel: swap out: pid %d (%s): swapped out, back in %u ms", proc::self_pid(), g_exe_path, hold_ms);
-  proc::swap_mark_out();
+  logf("ikernel: swap out: pid %d (%s): swapped out", proc::self_pid(), g_exe_path);
+  proc::swap_mark_out(mem.data(), static_cast<int>(mem.size()));
   send_fds(mine, "gone", 5, nullptr, 0);
   syscall(SYS_exit_group, 0);  // silently: no on_exit, the task and its ports stay
   __builtin_unreachable();
@@ -992,16 +1083,27 @@ bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, ui
 }  // namespace
 
 bool dry_run(const swapout::Image& img, const std::vector<uint8_t>& record, char* text, size_t len) {
-  return hand_over(img, record, 0, text, len);
+  return hand_over(img, record, true, 0, text, len);
 }
 
-bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, uint32_t hold_ms, char* text,
-              size_t len) {
+bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, char* text, size_t len) {
   if (proc::ppid_of(proc::self_pid()) != 1) {
     snprintf(text, len, "not launchd's child");
     return false;
   }
-  return hand_over(img, record, hold_ms ? hold_ms : 1, text, len);
+  long long next = kevent::ms_to_next_timer();
+  const long long mk = kevent::abs_to_ms_from_now(ipc::task_next_timer(proc::task_of_pid(proc::self_pid())));
+  if (mk >= 0 && (next < 0 || mk < next)) next = mk;
+  if (next >= 0 && next < 10000) {  // it would be back at once
+    snprintf(text, len, "its next timer is in %lld ms", next);
+    return false;
+  }
+  if (memobj_ids(img).size() > static_cast<size_t>(proc::kSwapMem)) {
+    snprintf(text, len, "it maps more than %d memory entries", proc::kSwapMem);
+    return false;
+  }
+  return hand_over(img, record, false, next < 0 ? kNoWake : static_cast<uint32_t>(std::min(next, 0x7fffffffLL)),
+                   text, len);
 }
 
 }  // namespace idroid::swapin
