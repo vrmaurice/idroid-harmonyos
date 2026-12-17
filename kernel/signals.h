@@ -197,6 +197,9 @@ extern uint32_t g_probe_after;
 void probe_tick();  // every trap: arms the probes at the program's 2000th
 void install_seccomp();
 
+// A new program: its counts of recovered calls start again (exec maps a written cache again).
+void fpac_after_exec();
+
 }  // namespace idroid
 
 // regs: x0..x7, sp, pc, x18

@@ -1897,6 +1897,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
+  fpac_after_exec();
   exec_image(gpath, argv, envp);
 }
 
@@ -2006,6 +2007,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   trap::reset_sync_after_fork();
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
+  fpac_after_exec();
   exec_image(path_copy, argv, envp);
 }
 

@@ -453,6 +453,28 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   return true;
 }
 
+uint64_t g_cc_lo = 0, g_cc_hi = 0;
+
+// The bounds of the executable sections of the image whose Mach-O header is at mh_addr.
+void note_corecrypto(uint64_t mh_addr) {
+  uint32_t mh[8];
+  memcpy(mh, reinterpret_cast<const void*>(mh_addr), sizeof mh);
+  if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) return;
+  const uint8_t* cmds = reinterpret_cast<const uint8_t*>(mh_addr + 32);
+  uint64_t lo = UINT64_MAX, hi = 0;
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+    uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
+    if (len < 8 || len > mh[5] - at) break;
+    if (cmd == 0x19 && len >= 72 && (rd<uint32_t>(cmds + at + 60) & 4)) {  // LC_SEGMENT_64, VM_PROT_EXECUTE
+      const uint64_t vmaddr = rd<uint64_t>(cmds + at + 24), vmsize = rd<uint64_t>(cmds + at + 32);
+      lo = std::min(lo, vmaddr);
+      hi = std::max(hi, vmaddr + vmsize);
+    }
+    at += len;
+  }
+  if (lo < hi) g_cc_lo = lo, g_cc_hi = hi;
+}
+
 void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   if (patches.empty()) return;
   std::sort(patches.begin(), patches.end());
@@ -492,7 +514,10 @@ void patch_shared_cache_fast_svc() {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
-    if (strcmp(name, "/usr/lib/system/libcorecrypto.dylib") == 0) continue;
+    if (strcmp(name, "/usr/lib/system/libcorecrypto.dylib") == 0) {
+      note_corecrypto(info.address);
+      continue;
+    }
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
                    strcmp(name, "/usr/lib/dyld") == 0 ||
                    strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
@@ -604,6 +629,8 @@ constexpr uint64_t kMainStackTop = 0x170000000ull;
 constexpr uint64_t kMainStackGuard = kMainStackTop - kMainStackSize - vm::kPage;
 KnownFile g_known[16];
 int g_nknown;
+swaprec::Static s_cc_lo{"corecrypto_lo", &g_cc_lo, sizeof g_cc_lo};
+swaprec::Static s_cc_hi{"corecrypto_hi", &g_cc_hi, sizeof g_cc_hi};
 swaprec::Static s_known{"known_files", g_known, sizeof g_known, [] { return sizeof(KnownFile) * static_cast<size_t>(g_nknown); }};
 swaprec::Static s_nknown{"known_count", &g_nknown, sizeof g_nknown};
 swaprec::Static s_cache_overflow{"cache_overflow", &g_cache_overflow, sizeof g_cache_overflow};
@@ -1079,6 +1106,12 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   return sp;
 }
 
+
+bool corecrypto_text(uint64_t* lo, uint64_t* hi) {
+  *lo = g_cc_lo;
+  *hi = g_cc_hi;
+  return g_cc_lo < g_cc_hi;
+}
 
 // ---- the swap record (swap_record.h) --------------------------------------------------------
 // The shared cache as this process has it mapped: where, which files and segments. A new

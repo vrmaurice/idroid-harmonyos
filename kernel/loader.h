@@ -58,4 +58,8 @@ int map_executable(const char* guest_path, Image* out);
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port);
 
+// libcorecrypto's code in the shared cache, which fwprep and the loader leave as it is (its
+// FIPS self-test hashes it): [*lo, *hi), or false before the cache is mapped.
+bool corecrypto_text(uint64_t* lo, uint64_t* hi);
+
 }  // namespace idroid::loader

@@ -1690,6 +1690,198 @@ extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
   call_leave(th, uc);
 }
 
+namespace {
+
+// ---- branches to signed pointers ---------------------------------------------------------
+// fwprep and the loader rewrite the cache's authenticated branches to plain ones (BLRAA Xn, Xm
+// to BLR Xn) and apply its authenticated pointers unsigned, but not corecrypto's code (its
+// FIPS self-test hashes it), which signs some pointers itself (its RNG's generate function,
+// which every arc4random and UUID reaches). A plain branch to one faults on the PAC bits,
+// and the fault handler resumes at the stripped address: a signal round trip a call, which
+// makes busy processes (securityd) spend minutes in the kernel. Such a pointer was signed in
+// this process, with its keys: so a branch site that takes one kFpacRewriteAfter times gets its
+// authenticated form back, found by signing the target with each register (as the branch
+// left them), zero or SP as modifier under keys A and B until one gives the pointer. A
+// pointer signed so is then checked by the hardware at no cost; an unsigned one through the
+// same site fails and is resumed as before. This process's copy of the page only; never in
+// corecrypto, nor in launchd's process (a cache it wrote makes every spawn from it map the
+// cache again).
+std::atomic<uint64_t> g_fpac_strips{0};
+std::atomic<uint32_t> g_fpac_rewrites{0};
+struct FpacSite {
+  std::atomic<uint64_t> site;
+  std::atomic<uint32_t> n;
+};
+constexpr int kFpacSites = 128;
+constexpr uint32_t kFpacRewriteAfter = 8;
+FpacSite g_fpac_sites[kFpacSites];
+
+uint32_t code_word(uint64_t at) {
+  if ((at & 3) || !vm::range_in_guest(at, 4)) return 0;
+  uint32_t w;
+  memcpy(&w, reinterpret_cast<const void*>(at), 4);
+  return w;
+}
+
+// The function a call to `to` lands in: through a branch island (ADRP X16; ADD X16; BR X16)
+// or a stub (ADRP X17; ADD X17; LDR X16, [X17]; BR X16), or `to` itself.
+uint64_t call_lands(uint64_t to) {
+  const uint32_t w0 = code_word(to), w1 = code_word(to + 4), w2 = code_word(to + 8), w3 = code_word(to + 12);
+  auto adrp_add = [&](unsigned rd) -> uint64_t {
+    if ((w0 & 0x9f00001fu) != (0x90000000u | rd) || (w1 & 0xffc003ffu) != (0x91000000u | rd << 5 | rd)) return 0;
+    const int64_t immhi = static_cast<int64_t>(static_cast<int32_t>(w0 << 8) >> 13);
+    const int64_t pages = (immhi << 2) | ((w0 >> 29) & 3);
+    return (to & ~0xfffull) + static_cast<uint64_t>(pages * 4096) + ((w1 >> 10) & 0xfff);
+  };
+  if (w2 == 0xd61f0200u) {  // BR X16
+    if (uint64_t at = adrp_add(16)) return at;
+  }
+  if (w2 == 0xf9400230u && w3 == 0xd61f0200u) {  // LDR X16, [X17]; BR X16
+    if (uint64_t slot = adrp_add(17); slot && vm::range_in_guest(slot, 8)) {
+      uint64_t v;
+      memcpy(&v, reinterpret_cast<const void*>(slot), 8);
+      return v & 0x0000007FFFFFFFFFull;
+    }
+  }
+  return to;
+}
+
+// PACIA/PACIB of `ptr` with `mod`, by this process's keys (the guest's).
+uint64_t sign_ia(uint64_t ptr, uint64_t mod) {
+  register uint64_t x16 asm("x16") = ptr;
+  register uint64_t x17 asm("x17") = mod;
+  asm volatile(".inst 0xdac10230" : "+r"(x16) : "r"(x17));  // PACIA X16, X17
+  return x16;
+}
+uint64_t sign_ib(uint64_t ptr, uint64_t mod) {
+  register uint64_t x16 asm("x16") = ptr;
+  register uint64_t x17 asm("x17") = mod;
+  asm volatile(".inst 0xdac10630" : "+r"(x16) : "r"(x17));  // PACIB X16, X17
+  return x16;
+}
+
+// The authenticated form of the plain branch `plain` (BLR/BR Xn) that `signed_ptr` (whose
+// address is `target`) passes, or 0: BLRAA/BLRAB/BRAA/BRAB Xn, Xm (SP too), or the Z forms.
+uint32_t authenticated_form(uint32_t plain, const mcontext_t& m, uint64_t target, uint64_t signed_ptr) {
+  const bool link = (plain & 0x00200000u) != 0;
+  const unsigned n = (plain >> 5) & 31;
+  for (int key = 0; key < 2; ++key) {
+    auto sign = key ? sign_ib : sign_ia;
+    const uint32_t k = key ? 0x400u : 0;
+    if (sign(target, 0) == signed_ptr)
+      return (link ? 0xd63f081fu : 0xd61f081fu) | k | n << 5;  // BLRAAZ/BRAAZ (B: BLRABZ/BRABZ)
+    for (unsigned r = 0; r < 32; ++r) {
+      const uint64_t mod = r == 31 ? m.sp : m.regs[r];
+      if (sign(target, mod) == signed_ptr) return (link ? 0xd73f0800u : 0xd71f0800u) | k | n << 5 | r;
+    }
+  }
+  return 0;
+}
+
+void fpac_recovered(const mcontext_t& m, uint64_t target, uint64_t raw_pc) {
+  const uint64_t count = g_fpac_strips.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t lr = m.regs[30];
+  // The branch that took the signed pointer still holds it in its register: a BLR at lr - 4,
+  // or a BR (a tail call) in the function that call went to, or after the call in its caller.
+  uint64_t site = 0;
+  unsigned reg = 31;
+  const uint32_t call = code_word(lr - 4);
+  // A BR Xn holding the pointer in [from, from + len); a direct B there (a tail call to a stub
+  // elsewhere: LDR X16, [X17]; BR X16) is followed, a few of them.
+  int follows = 0;
+  auto find_br = [&](auto& self, uint64_t from, uint64_t len) -> void {
+    uint64_t jumps[4];
+    int njumps = 0;
+    for (uint64_t at = from; !site && at && at < from + len; at += 4) {
+      const uint32_t w = code_word(at);
+      if (!w) break;
+      if ((w & 0xfffffc1fu) == 0xd61f0000u && m.regs[(w >> 5) & 31] == raw_pc) {  // BR Xn
+        site = at;
+        reg = (w >> 5) & 31;
+      } else if ((w & 0xfc000000u) == 0x14000000u && njumps < 4) {  // B imm26
+        const int64_t off = static_cast<int64_t>(static_cast<int32_t>(w << 6) >> 6) * 4;
+        const uint64_t to = at + static_cast<uint64_t>(off);
+        if (to < from || to >= from + len) jumps[njumps++] = to;
+      }
+    }
+    for (int j = 0; j < njumps && !site && follows < 12; ++j) {
+      ++follows;
+      self(self, jumps[j], 64);
+    }
+  };
+  if ((call & 0xfffffc1fu) == 0xd63f0000u) {  // BLR Xn
+    if (m.regs[(call >> 5) & 31] == raw_pc) {
+      site = lr - 4;
+      reg = (call >> 5) & 31;
+    } else {
+      find_br(find_br, m.regs[(call >> 5) & 31] & 0x0000007FFFFFFFFFull & ~3ull, 4096);  // what it called
+    }
+  } else if ((call & 0xfc000000u) == 0x94000000u) {  // BL
+    const int64_t off = static_cast<int64_t>(static_cast<int32_t>(call << 6) >> 6) * 4;
+    find_br(find_br, call_lands(lr - 4 + static_cast<uint64_t>(off)), 4096);
+  }
+  if (!site && call) find_br(find_br, lr, 4096);  // the caller's tail call, after the call returned
+  const char* what = "";
+  uint64_t cc_lo = 0, cc_hi = 0;
+  loader::corecrypto_text(&cc_lo, &cc_hi);
+  if (site && reg != 31 && !(site >= cc_lo && site < cc_hi)) {
+    FpacSite* slot = nullptr;
+    for (auto& s : g_fpac_sites) {
+      uint64_t cur = s.site.load(std::memory_order_acquire);
+      if (cur == site) { slot = &s; break; }
+      if (!cur && s.site.compare_exchange_strong(cur, site)) { slot = &s; break; }
+      if (cur == site) { slot = &s; break; }
+    }
+    if (slot && slot->n.fetch_add(1, std::memory_order_relaxed) + 1 == kFpacRewriteAfter) {
+      const uint32_t plain = code_word(site);
+      const uint32_t form = authenticated_form(plain, m, target, raw_pc);
+      if (proc::self_pid() == 1) {
+        what = ", kept (launchd)";
+      } else if (!form) {
+        what = ", kept (no key and modifier give the pointer)";
+      } else if (vm::write_code(site, &form, sizeof form)) {
+        g_fpac_rewrites.fetch_add(1, std::memory_order_relaxed);
+        what = ", authenticated form put back";
+      } else {
+        what = ", not writable";
+      }
+    }
+  }
+  if (!site && (count & (count - 1)) == 0) {
+    // Not found: the call, where it went, and the first indirect branch there.
+    uint64_t entry = 0, at_br = 0;
+    uint32_t br = 0;
+    if ((call & 0xfc000000u) == 0x94000000u) {
+      const int64_t off = static_cast<int64_t>(static_cast<int32_t>(call << 6) >> 6) * 4;
+      entry = call_lands(lr - 4 + static_cast<uint64_t>(off));
+      for (uint64_t at = entry; at && at < entry + 4096; at += 4) {
+        const uint32_t w = code_word(at);
+        if (!w) break;
+        if ((w & 0xfe9ff000u) == 0xd61f0000u) { at_br = at; br = w; break; }  // BR/BLR/RET and their A/B forms
+      }
+    }
+    logf("ikernel: fpac: pid %d: unresolved: call %#x at %#llx, lands %#llx, branch %#x at %#llx (x%u %#llx)",
+         proc::self_pid(), call, (unsigned long long)(lr - 4), (unsigned long long)entry, br,
+         (unsigned long long)at_br, (br >> 5) & 31, (unsigned long long)m.regs[(br >> 5) & 31]);
+  }
+  if (*what || (count & (count - 1)) == 0)
+    logf("ikernel: fpac: pid %d (%s): %llu branches to signed pointers recovered, %u sites fixed (pc %#llx lr %#llx "
+         "site %#llx [%08x %08x])%s",
+         proc::self_pid(), g_exe_path, (unsigned long long)count, g_fpac_rewrites.load(), (unsigned long long)raw_pc,
+         (unsigned long long)lr, (unsigned long long)site, code_word(site - 4), code_word(site), what);
+}
+
+}  // namespace
+
+void fpac_after_exec() {
+  g_fpac_strips.store(0, std::memory_order_relaxed);
+  g_fpac_rewrites.store(0, std::memory_order_relaxed);
+  for (auto& s : g_fpac_sites) {
+    s.site.store(0, std::memory_order_relaxed);
+    s.n.store(0, std::memory_order_relaxed);
+  }
+}
+
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
   uint64_t pc = uc->uc_mcontext.pc;
@@ -1784,6 +1976,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       errno = saved_errno;
       if (got == sizeof probe_insn) {
         uc->uc_mcontext.pc = stripped_pc;
+        fpac_recovered(uc->uc_mcontext, stripped_pc, pc);
         return;
       }
     }
