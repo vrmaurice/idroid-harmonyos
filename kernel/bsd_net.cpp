@@ -2508,29 +2508,23 @@ void net_save(swaprec::Writer& w) {
   }
   w.end();
 }
-}  // namespace
 
-swaprec::RoundTrip net_swap_round_trip(swaprec::Writer& w) {
-  swaprec::RoundTrip t{"net", false, 0, ""};
-  std::lock_guard<std::mutex> ctl_hold(g_ctl_lock);
-  std::lock_guard<std::mutex> necp_hold(g_necp_lock);
-  const size_t at = w.size();
-  net_save(w);
-  t.bytes = w.size() - at;
-  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
-  // Tear down. The descriptors' fds, the control sockets' peers and the route watch stay
-  // open: they are the process's descriptors, which a swap hands over by number.
+// Under g_ctl_lock and g_necp_lock: tears down and rebuilds everything the section covers.
+// The NECP descriptors are rebuilt into new mappings and the old ones are handed back in `old`
+// (the caller unmaps them once it no longer needs them); unreadable, the process keeps its old
+// ones. The descriptors' fds, the control sockets' peers and the route watch stay open: they
+// are the process's descriptors, which a swap hands over by number.
+bool net_load(const uint8_t* rec, size_t size, char* why, size_t len, std::vector<NecpDescriptor>& old) {
   for (auto& b : g_inert_ctl) b.store(0, std::memory_order_relaxed);
   for (auto& p : g_lo_peers)
     if (p.load(std::memory_order_relaxed)) p.store(0, std::memory_order_relaxed);
   g_ctl_sockets.clear();
-  std::vector<NecpDescriptor> old_necp;
-  old_necp.swap(g_necp);  // unmapped once the new ones are checked
-  swaprec::Reader r(first);
-  auto bad = [&](const char* why) {
-    snprintf(t.why, sizeof t.why, "%s", why);
-    if (g_necp.empty()) g_necp.swap(old_necp);  // the process keeps its descriptors
-    return t;
+  old.swap(g_necp);
+  swaprec::Reader r(rec, size);
+  auto bad = [&](const char* what) {
+    snprintf(why, len, "%s", what);
+    if (g_necp.empty()) g_necp.swap(old);  // the process keeps its descriptors
+    return false;
   };
   uint64_t inert[kInertBits / 64];
   uint32_t n;
@@ -2588,6 +2582,38 @@ swaprec::RoundTrip net_swap_round_trip(swaprec::Writer& w) {
   g_necp.swap(rebuilt);
   g_has_necp = has_necp;
   g_route_source = route_source;
+  return true;
+}
+}  // namespace
+
+namespace net_swap {
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  std::lock_guard<std::mutex> ctl_hold(g_ctl_lock);
+  std::lock_guard<std::mutex> necp_hold(g_necp_lock);
+  net_save(w);
+  return true;
+}
+
+// The old NECP descriptors (none use them where the record is loaded) are unmapped on return.
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  std::lock_guard<std::mutex> ctl_hold(g_ctl_lock);
+  std::lock_guard<std::mutex> necp_hold(g_necp_lock);
+  std::vector<NecpDescriptor> old;
+  return net_load(rec, n, why, len, old);
+}
+}  // namespace net_swap
+
+swaprec::RoundTrip net_swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"net", false, 0, ""};
+  std::lock_guard<std::mutex> ctl_hold(g_ctl_lock);
+  std::lock_guard<std::mutex> necp_hold(g_necp_lock);
+  const size_t at = w.size();
+  net_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  // The old NECP descriptors are kept, and unmapped only once the new ones are checked.
+  std::vector<NecpDescriptor> old_necp;
+  if (!net_load(first.data(), first.size(), t.why, sizeof t.why, old_necp)) return t;
   swaprec::Writer again;
   net_save(again);
   if (again.bytes() != first) {

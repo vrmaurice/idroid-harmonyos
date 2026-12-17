@@ -17,7 +17,7 @@ this end asks of it.
   scripts/devlink.py probe
       Asks the app to run its declared-process probe (Probe.java); the report arrives in
       build/devlink/logs as probe-*.txt after about three minutes.
-  scripts/devlink.py drill [--count 1] [--every 15]
+  scripts/devlink.py drill [--count 1] [--every 15] [--only NAME]
       Asks the app for swap drills: every iOS process freezes all its threads, holds them
       2 s and thaws them (docs/process-swapping-plan.md, phase 1); ikernel.log says how.
   scripts/devlink.py shot
@@ -203,7 +203,7 @@ def drill(args):
     for i in range(args.count):
         if i:
             time.sleep(args.every)
-        ask("drill")
+        ask("drill " + args.only if args.only else "drill")
         end = time.time() + 30
         while os.path.exists(CMD) and time.time() < end:
             time.sleep(0.5)
@@ -256,6 +256,7 @@ def main():
     d = sub.add_parser("drill")
     d.add_argument("--count", type=int, default=1)
     d.add_argument("--every", type=int, default=15)
+    d.add_argument("--only", default="", help="drill only the processes whose name contains this")
     u = sub.add_parser("push")
     u.add_argument("--apk", default=os.path.join(ROOT, "build", "apk", "idroid.apk"))
     args = p.parse_args()

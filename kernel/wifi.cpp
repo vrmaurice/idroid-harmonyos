@@ -960,7 +960,39 @@ void kev_save(swaprec::Writer& w) {
   w.put(g_kev_sockets.data(), g_kev_sockets.size() * sizeof(KevSocket));
   w.end();
 }
+
+// Under g_kev_lock. g_kev_watching comes back as it was written: it says that the process had
+// a watcher, which whoever restores the process starts again (swap_load starts no thread).
+bool kev_load(const uint8_t* rec, size_t size, char* why, size_t len) {
+  g_kev_sockets.clear();
+  g_kev_seen = 0;
+  swaprec::Reader r(rec, size);
+  uint32_t n;
+  bool watching;
+  if (!r.open(swaprec::tag("WIFI")) || !r.get(watching) || !r.get(g_kev_seen) || !r.get(n) || n > 4096) {
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  g_kev_sockets.resize(n);
+  if (!r.get(g_kev_sockets.data(), n * sizeof(KevSocket))) {
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  g_kev_watching = watching;
+  return true;
+}
 }  // namespace
+
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  std::lock_guard<std::mutex> hold(g_kev_lock);
+  kev_save(w);
+  return true;
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  std::lock_guard<std::mutex> hold(g_kev_lock);
+  return kev_load(rec, n, why, len);
+}
 
 swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"wifi", false, 0, ""};
@@ -970,21 +1002,9 @@ swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   t.bytes = w.size() - at;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
   const bool watching = g_kev_watching;
-  g_kev_sockets.clear();
-  g_kev_seen = 0;
-  swaprec::Reader r(first);
-  uint32_t n;
-  bool was_watching;
-  if (!r.open(swaprec::tag("WIFI")) || !r.get(was_watching) || !r.get(g_kev_seen) || !r.get(n) || n > 4096) {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
-  }
-  g_kev_sockets.resize(n);
-  if (!r.get(g_kev_sockets.data(), n * sizeof(KevSocket))) {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
-  }
+  const bool loaded = kev_load(first.data(), first.size(), t.why, sizeof t.why);
   g_kev_watching = watching;  // (the thread is this process's: in place it keeps running)
+  if (!loaded) return t;
   swaprec::Writer again;
   kev_save(again);
   if (again.bytes() != first) {

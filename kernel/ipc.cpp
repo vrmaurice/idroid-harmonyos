@@ -3063,7 +3063,36 @@ void ipc_save(swaprec::Writer& w) {
   w.put(g_timers, sizeof(uint32_t) * (g_ntimers < kTimerList ? g_ntimers : kTimerList));
   w.end();
 }
+
+// Under the ipc lock. The task slot is taken as the record's: the slot itself, in the arena,
+// is adopted elsewhere. Unreadable, it leaves the timer thread to walk the port table.
+bool ipc_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  memset(g_timers, 0, sizeof g_timers);
+  g_ntimers = 0;
+  g_timers_all = false;
+  swaprec::Reader r(rec, n);
+  int task;
+  if (!r.open(swaprec::tag("IPCT")) || !r.get(task) || !r.get(g_ntimers) || !r.get(g_timers_all) ||
+      !r.get(g_timers, sizeof(uint32_t) * (g_ntimers < kTimerList ? g_ntimers : kTimerList))) {
+    g_timers_all = true;  // the timer thread then walks the port table: nothing is lost
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  g_task = task;
+  return true;
+}
 }  // namespace
+
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  IpcHold h;
+  ipc_save(w);
+  return true;
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  IpcHold h;
+  return ipc_load(rec, n, why, len);
+}
 
 swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"ipc", false, 0, ""};
@@ -3073,14 +3102,10 @@ swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   t.bytes = w.size() - at;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
   const int task = g_task;
-  memset(g_timers, 0, sizeof g_timers);
-  g_ntimers = 0;
-  g_timers_all = false;
-  swaprec::Reader r(first);
-  int rtask;
-  if (!r.open(swaprec::tag("IPCT")) || !r.get(rtask) || !r.get(g_ntimers) || !r.get(g_timers_all) ||
-      !r.get(g_timers, sizeof(uint32_t) * (g_ntimers < kTimerList ? g_ntimers : kTimerList)) || rtask != task) {
-    g_timers_all = true;  // the timer thread then walks the port table: nothing is lost
+  if (!ipc_load(first.data(), first.size(), t.why, sizeof t.why)) return t;
+  if (g_task != task) {  // in place, the record must name this process's own slot
+    g_task = task;
+    g_timers_all = true;
     snprintf(t.why, sizeof t.why, "unreadable");
     return t;
   }

@@ -3,6 +3,8 @@
 // Guest threads: pthreads (bsdthread_create/terminate) and the workqueue
 // (workq_kernreturn), each a host thread running guest code natively.
 #pragma once
+
+#include <vector>
 #include <cstdint>
 #include <ucontext.h>
 
@@ -51,5 +53,8 @@ struct WorkerRec {
 void** thread_worker_slot();
 void worker_record(const void* worker, WorkerRec* out);
 void worker_apply(void* worker, const WorkerRec& r);
+
+// Whether two WORK sections of a swap record agree, the workers' counts aside.
+bool swap_same_work(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b);
 
 }  // namespace idroid::threads

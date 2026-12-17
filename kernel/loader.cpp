@@ -1135,15 +1135,41 @@ void loader_save(swaprec::Writer& w) {
 }
 }  // namespace
 
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  loader_save(w);
+  return true;
+}
+
+// The shared cache cannot be mapped again under a running process: the record is compared with
+// this process's, which it inherited from launchd's, and nothing is replaced.
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  swaprec::Reader r(rec, n);
+  if (!r.open(swaprec::tag("LOAD"))) {
+    snprintf(why, len, "no section");
+    return false;
+  }
+  std::vector<uint8_t> saved(r.left());
+  r.get(saved.data(), saved.size());
+  swaprec::Writer was, here;
+  was.begin(swaprec::tag("LOAD"));
+  was.put(saved.data(), saved.size());
+  was.end();
+  loader_save(here);
+  if (here.bytes() != was.bytes()) {
+    snprintf(why, len, "another shared cache layout here");
+    return false;
+  }
+  return true;
+}
+
 swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"loader", false, 0, ""};
   const size_t at = w.size();
   loader_save(w);
   t.bytes = w.size() - at;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
-  swaprec::Writer again;
-  loader_save(again);
-  if (again.bytes() != first) {
+  char why[96];
+  if (!swap_load(first.data(), first.size(), why, sizeof why)) {
     snprintf(t.why, sizeof t.why, "changed while frozen");
     return t;
   }

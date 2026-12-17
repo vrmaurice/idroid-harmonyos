@@ -3520,32 +3520,16 @@ bool iokit_save(swaprec::Writer& w, ObjectList<Connection>& conns, ObjectList<It
   if (!ok) snprintf(why, why_len, "holds HID connections or services");
   return ok;
 }
-}  // namespace
 
-swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
-  swaprec::RoundTrip t{"iokit", false, 0, ""};
-  const size_t at = w.size();
-  const bool clean = iokit_save(w, g_conns, g_iters, t.why, sizeof t.why);
-  t.bytes = w.size() - at;
-  if (!clean) return t;
-  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
-  // The lists only grow and their objects are in use: they are rebuilt into new lists, as a
-  // new process would, and those are compared.
-  ObjectList<Connection> conns;
-  ObjectList<Iterator> iters;
-  struct Free {
-    ObjectList<Connection>& c;
-    ObjectList<Iterator>& i;
-    ~Free() {
-      c.free_all();
-      i.free_all();
-    }
-  } free_lists{conns, iters};
-  swaprec::Reader r(first);
+// Adds the record's connections and iterators to the lists, at the numbers they had there
+// (the lists start empty).
+bool iokit_rebuild(const uint8_t* rec, size_t size, ObjectList<Connection>& conns, ObjectList<Iterator>& iters,
+                   char* why, size_t why_len) {
+  swaprec::Reader r(rec, size);
   uint64_t n;
   auto bad = [&] {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
+    snprintf(why, why_len, "unreadable");
+    return false;
   };
   if (!r.open(swaprec::tag("IOKT")) || !r.get(n)) return bad();
   for (uint64_t i = 0; i < n; ++i) {
@@ -3562,10 +3546,45 @@ swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
     const uint64_t k = iters.add(std::move(items));
     iters.at(k)->pos.store(pos, std::memory_order_relaxed);
   }
+  return true;
+}
+}  // namespace
+
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  return iokit_save(w, g_conns, g_iters, why, len);
+}
+
+// In the process loading the record no thread uses the lists yet: they are emptied and
+// rebuilt in place.
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  g_conns.free_all();
+  g_iters.free_all();
+  return iokit_rebuild(rec, n, g_conns, g_iters, why, len);
+}
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"iokit", false, 0, ""};
+  const size_t at = w.size();
+  const bool clean = iokit_save(w, g_conns, g_iters, t.why, sizeof t.why);
+  t.bytes = w.size() - at;
+  if (!clean) return t;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  // The lists only grow and their objects are in use: they are rebuilt into new lists, as a
+  // new process would, and those are compared. (swap_load rebuilds into the process's own
+  // lists, which nothing uses yet where it runs.)
+  ObjectList<Connection> conns;
+  ObjectList<Iterator> iters;
+  struct Free {
+    ObjectList<Connection>& c;
+    ObjectList<Iterator>& i;
+    ~Free() {
+      c.free_all();
+      i.free_all();
+    }
+  } free_lists{conns, iters};
+  if (!iokit_rebuild(first.data(), first.size(), conns, iters, t.why, sizeof t.why)) return t;
   swaprec::Writer again;
   char why2[96];
-  const size_t hid = g_hid.size();
-  (void)hid;
   iokit_save(again, conns, iters, why2, sizeof why2);
   if (again.bytes() != first) {
     snprintf(t.why, sizeof t.why, "differs after rebuilding");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#include "swap_in.h"
 #include "swap_out.h"
 #include <string>
 #include "threads.h"
@@ -629,6 +630,19 @@ void* drill_main(void*) {
              proc::self_pid(), g_exe_path, img.regions, img.anon, img.file, img.cache, img.twice, img.shared, img.reserved,
              (unsigned long long)img.pages, (unsigned long long)(img.bytes >> 10), img.memfds.size(), img.memr.size(),
              took / 1000000, nbad ? ", CHANGED meanwhile: " : "", bad);
+        // Phase 3, step 2: launchd's process rebuilds it in a restore child, which checks it
+        // and exits; this process goes on (pid 1 is launchd's process itself).
+        std::vector<uint8_t> record;
+        char text[512];
+        if (proc::self_pid() == 1) {
+        } else if (!swapin::build_record(img, record, why, sizeof why)) {
+          logf("ikernel: swap dry run: pid %d (%s): no record: %s", proc::self_pid(), g_exe_path, why);
+        } else {
+          const long long d0 = mono_ns();
+          const bool answered = swapin::dry_run(img, record, text, sizeof text);
+          logf("ikernel: swap dry run: pid %d (%s): record %zu bytes, %s%s (%lld ms)", proc::self_pid(), g_exe_path,
+               record.size(), answered ? "" : "FAILED: ", text, (mono_ns() - d0) / 1000000);
+        }
         swapout::drop(img);
       } else {
         logf("ikernel: swap out: pid %d (%s): refused: %s", proc::self_pid(), g_exe_path, why);
@@ -2484,6 +2498,77 @@ void install_seccomp() {
   // TSYNC: every thread of the process gets the filter.
   if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0)
     fatal("seccomp: %s", strerror(errno));
+}
+
+// ---- the guest-signal sections of a swap record, for a real swap (phase 3) ------------------
+
+void signals_swap_save(swaprec::Writer& w) {
+  {
+    SigActHold hold;
+    sig_save(w);
+  }
+  contexts_save(w, nullptr);
+  tls_save(w);
+}
+
+bool signals_swap_load(const uint8_t* rec, size_t n, char* why, size_t len, SwapThreads* threads) {
+  swaprec::Reader r(rec, n);
+  {
+    SigActHold hold;
+    uint32_t pending;
+    uint8_t reap;
+    bool autoreap, caught;
+    if (!r.open(swaprec::tag("SIGS")) || !r.get(g_guest_actions) || !r.get(g_pending_siginfo) ||
+        !r.get(g_pending_sender_pid) || !r.get(pending) || !r.get(reap) || !r.get(autoreap) || !r.get(caught)) {
+      snprintf(why, len, "SIGS unreadable");
+      return false;
+    }
+    __atomic_store_n(&g_pending_guest_sigs, pending, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_need_reap_children, reap, __ATOMIC_RELEASE);
+    g_sigchld_autoreap.store(autoreap);
+    g_sigchld_caught.store(caught);
+  }
+  // The threads: read here and kept for the restore, which recreates them.
+  int32_t nthreads, dormant_n;
+  if (!r.open(swaprec::tag("THRD")) || !r.get(nthreads) || !r.get(dormant_n) || nthreads < 0 ||
+      nthreads > static_cast<int32_t>(std::size(g_live))) {
+    snprintf(why, len, "THRD unreadable");
+    return false;
+  }
+  if (threads) {
+    threads->standing = nthreads;
+    threads->dormant = dormant_n;
+  }
+  for (int32_t k = 0; k < nthreads; ++k) {
+    ThreadRec t;
+    if (!r.get(t)) {
+      snprintf(why, len, "THRD thread %d unreadable", k);
+      return false;
+    }
+    if (threads && !t.has_fp) ++threads->without_fp;
+  }
+  uint32_t plen;
+  int32_t ntls;
+  char cwd[path::kMax];
+  if (!r.open(swaprec::tag("TTLS")) || !r.get(plen) || plen >= sizeof cwd || !r.get(cwd, plen) || !r.get(ntls) ||
+      ntls != nthreads) {
+    snprintf(why, len, "TTLS unreadable");
+    return false;
+  }
+  for (int32_t k = 0; k < ntls; ++k) {
+    TlsRec t;
+    std::string c;
+    if (!r.get(t) || t.cwd_len >= path::kMax) {
+      snprintf(why, len, "TTLS thread %d unreadable", k);
+      return false;
+    }
+    c.resize(t.cwd_len);
+    if (!r.get(c.data(), t.cwd_len)) {
+      snprintf(why, len, "TTLS thread %d unreadable", k);
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace idroid

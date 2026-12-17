@@ -75,7 +75,57 @@ void statics_save(Writer& w) {
   w.end();
 }
 
+// Tears down what the record holds of each static, by name, then puts it back.
+bool statics_load(const uint8_t* rec, size_t size, char* why, size_t len) {
+  {
+    Reader r(rec, size);
+    r.open(tag("STAT"));
+    uint32_t n;
+    while (r.get(n)) {
+      char name[96];
+      uint64_t u;
+      if (n >= sizeof name || !r.get(name, n) || !r.get(u)) break;
+      name[n] = 0;
+      Static* s = g_statics;
+      while (s && strcmp(s->name, name) != 0) s = s->next;
+      if (!s || u > s->n) break;
+      memset(s->p, 0, u);
+      std::vector<uint8_t> skip(u);
+      r.get(skip.data(), u);
+    }
+  }
+  Reader r(rec, size);
+  if (!r.open(tag("STAT"))) {
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  uint32_t n;
+  while (r.get(n)) {
+    char name[96];
+    uint64_t u;
+    if (n >= sizeof name || !r.get(name, n) || !r.get(u)) {
+      snprintf(why, len, "unreadable");
+      return false;
+    }
+    name[n] = 0;
+    Static* s = g_statics;
+    while (s && strcmp(s->name, name) != 0) s = s->next;
+    if (!s || u > s->n || !r.get(s->p, u)) {
+      snprintf(why, len, "no static %s here", name);
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
+
+bool swap_save(Writer& w, char* why, size_t len) {
+  statics_save(w);
+  return true;
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) { return statics_load(rec, n, why, len); }
 
 RoundTrip statics_round_trip(Writer& w) {
   RoundTrip t{"statics", false, 0, ""};
@@ -83,41 +133,7 @@ RoundTrip statics_round_trip(Writer& w) {
   statics_save(w);
   t.bytes = w.size() - at;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
-  // Tear down what was written of each, then put it back by name.
-  {
-    Reader r(first);
-    r.open(tag("STAT"));
-    for (Static* s = g_statics; s; s = s->next) {
-      uint32_t len;
-      uint64_t u;
-      char name[96];
-      if (!r.get(len) || len >= sizeof name || !r.get(name, len) || !r.get(u) || u > s->n) break;
-      std::vector<uint8_t> skip(u);
-      r.get(skip.data(), u);
-      memset(s->p, 0, u);
-    }
-  }
-  Reader r(first);
-  if (!r.open(tag("STAT"))) {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
-  }
-  uint32_t len;
-  while (r.get(len)) {
-    char name[96];
-    uint64_t u;
-    if (len >= sizeof name || !r.get(name, len) || !r.get(u)) {
-      snprintf(t.why, sizeof t.why, "unreadable");
-      return t;
-    }
-    name[len] = 0;
-    Static* s = g_statics;
-    while (s && strcmp(s->name, name) != 0) s = s->next;
-    if (!s || u > s->n || !r.get(s->p, u)) {
-      snprintf(t.why, sizeof t.why, "no static %s here", name);
-      return t;
-    }
-  }
+  if (!statics_load(first.data(), first.size(), t.why, sizeof t.why)) return t;
   Writer again;
   statics_save(again);
   if (again.bytes() != first) {

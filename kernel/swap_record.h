@@ -88,9 +88,34 @@ inline Static* g_statics = nullptr;
 
 RoundTrip statics_round_trip(Writer& w);
 
+// The two halves of a module's round trip, for a real swap (phase 3). swap_save writes the
+// module's section under its lock; false (with `why`) where the process cannot be swapped.
+// swap_load takes the whole record, opens its own section, and under its lock tears down the
+// module's process-local state and rebuilds it from the section, replacing the live state (the
+// process loading it runs none of the module's work yet). It touches nothing in the arena.
+// False (with `why`) when the section is missing or unreadable.
+#define IDROID_SWAP_HALVES                                     \
+  bool swap_save(::idroid::swaprec::Writer& w, char* why, size_t len); \
+  bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len);
+IDROID_SWAP_HALVES
+
 }  // namespace idroid::swaprec
 
 namespace idroid {
+namespace kevent { IDROID_SWAP_HALVES }
+namespace ipc { IDROID_SWAP_HALVES }
+namespace iokit { IDROID_SWAP_HALVES }
+namespace battery { IDROID_SWAP_HALVES }
+namespace wifi { IDROID_SWAP_HALVES }
+namespace memobj { IDROID_SWAP_HALVES }
+namespace iosurface { IDROID_SWAP_HALVES }
+namespace vm { IDROID_SWAP_HALVES }
+namespace loader { IDROID_SWAP_HALVES }
+namespace threads { IDROID_SWAP_HALVES }
+namespace trap {
+namespace bsd_swap { IDROID_SWAP_HALVES }  // BSDS (bsd.cpp)
+namespace net_swap { IDROID_SWAP_HALVES }  // NETS (bsd_net.cpp)
+}  // namespace trap
 namespace kevent { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
 namespace ipc { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }
 namespace iokit { swaprec::RoundTrip swap_round_trip(swaprec::Writer& w); }

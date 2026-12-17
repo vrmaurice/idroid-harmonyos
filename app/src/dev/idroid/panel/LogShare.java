@@ -110,15 +110,27 @@ final class LogShare {
     /**
      * Sends kDrillSignal (62) to every live libikernel.so process: each freezes all its guest
      * threads, holds them two seconds and thaws them (process swapping, phase 1), and logs how
-     * it went. Returns how many processes it reached.
+     * it went. With `only`, just the processes whose name (/proc/pid/comm) contains it, so that
+     * one process at a time has the swapper to itself. Returns how many processes it reached.
      */
-    static int swapDrill() {
+    static int swapDrill(String only) {
         int n = 0;
         for (int pid : ikernelPids()) {
+            if (only != null && !only.isEmpty()) {
+                String comm = "";
+                try (java.io.BufferedReader r = new java.io.BufferedReader(
+                        new java.io.FileReader("/proc/" + pid + "/comm"))) {
+                    String line = r.readLine();
+                    if (line != null) comm = line.trim();
+                } catch (IOException ignored) {
+                    continue;
+                }
+                if (!comm.contains(only)) continue;
+            }
             try { android.system.Os.kill(pid, 62); n++; }
             catch (android.system.ErrnoException ignored) { }
         }
-        android.util.Log.i("idroid", "swap drill sent to " + n + " processes");
+        android.util.Log.i("idroid", "swap drill sent to " + n + " processes" + (only == null ? "" : " named *" + only + "*"));
         return n;
     }
 

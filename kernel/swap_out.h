@@ -47,6 +47,10 @@ struct Image {
 bool take(Image& img, char* why, size_t why_len);
 void drop(Image& img);
 
+// Reads the MEMR section of a record back into img's table, page lists and paths (no memfds:
+// those arrive as descriptors, `memfds` of them).
+bool parse(const uint8_t* rec, size_t n, Image& img, uint32_t* memfds);
+
 // Hashes the saved pages of each region again as memory now holds them, and compares them with
 // the image: what a restore must give. Returns the number of regions that differ.
 size_t check(const Image& img, char* first_bad, size_t len);

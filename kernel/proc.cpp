@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "proc.h"
+#include "swap_in.h"
 #include "swap_record.h"
 
 #include "battery.h"
@@ -70,6 +71,7 @@ pid_t fork_guest() {
   pid_t child = ::fork();
   const int saved_errno = errno;
   if (child == 0) path::fork_child();
+  swapin::after_fork(child == 0);
   trap::codesign_after_fork();
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
@@ -83,6 +85,15 @@ pid_t fork_guest() {
   errno = saved_errno;
   return child;
 }
+
+}  // namespace
+
+// For the swapper thread in launchd's process: a restore child (swap_in.cpp), forked as a
+// spawn is.
+pid_t fork_for_restore() { return fork_guest(); }
+
+
+namespace {
 
 struct Proc {
   bool used;
@@ -120,6 +131,7 @@ struct Proc {
   int64_t clean_since_ns;         // when it was last tracked or became clean (its idle deferral)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+  bool swap_keep;  // being swapped (swap_in.cpp): the budget never sheds it meanwhile
 };
 
 // One program the process budget has shed (by path hash), kept in the arena so every host
@@ -151,6 +163,7 @@ struct Table {
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
   int32_t max_procs;               // soft live-process cap for 32-proc capped hosts (0 = off)
+  int32_t restoring;               // under lock: restore children (swap_in.cpp), live processes too
   BudgetShed budget_shed[kBudgetShedHistory];  // under lock
   BudgetWait budget_wait[kBudgetWaits];        // under lock
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
@@ -844,6 +857,7 @@ std::atomic<bool> g_spawn_gate{false};
 int count_live_procs(int* shedding = nullptr) {
   int live = 0, dying = 0;
   shm::Hold h(g->lock);
+  live += g->restoring;  // host processes with no slot of their own, counted by the host's cap
   for (const auto& p : g->procs)
     if (p.used && !p.exited) {
       ++live;
@@ -926,7 +940,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
         ++shedding;
         continue;
       }
-      if (p.host_pid <= 0 || p.pid == 1 || p.host_pid == my_host) continue;
+      if (p.host_pid <= 0 || p.pid == 1 || p.host_pid == my_host || p.swap_keep) continue;
       const std::string_view gp(p.path);
       if (gp.empty()) continue;
       int tier = -1;
@@ -2536,6 +2550,64 @@ int task_suspend_resume(int task, bool suspend) {
   }
   trap::Sys r = suspend_resume(pid, suspend);
   return r.err ? 4 : 0;
+}
+
+void give_restore_place();
+
+// A restore child is a host process like any other, and the host's cap counts it: it takes a
+// place in the budget first, never the last one (a spawn at the hard cap would have none). With
+// none free it makes room as a spawn at the cap does (an idle daemon shed, never `keep_pid`, the
+// process being swapped), and waits up to 2 s for it to be reaped.
+bool take_restore_place(int32_t keep_pid) {
+  if (!g) return false;
+  auto try_take = [] {
+    shm::Hold h(g->lock);
+    if (g->max_procs > 0) {
+      int live = g->restoring;
+      for (const auto& p : g->procs) live += p.used && !p.exited;
+      if (live + 1 >= g->max_procs + 2) return false;
+    }
+    ++g->restoring;
+    return true;
+  };
+  if (try_take()) return true;
+  auto mark = [keep_pid](bool on) {
+    shm::Hold h(g->lock);
+    for (auto& p : g->procs)
+      if (p.used && p.pid == keep_pid) p.swap_keep = on;
+  };
+  // Claimed first, then made room for: a spawn waiting for a free slot counts the claim (in
+  // count_live_procs) and goes on waiting, instead of taking the slot the shed frees.
+  {
+    shm::Hold h(g->lock);
+    ++g->restoring;
+  }
+  auto room = [] {
+    shm::Hold h(g->lock);
+    int live = g->restoring;
+    for (const auto& p : g->procs) live += p.used && !p.exited;
+    return live <= g->max_procs + 2;  // the claim included: at most the hard cap
+  };
+  mark(true);
+  bool took = false;
+  if (shed_for_proc_budget(g->max_procs, true, true) > 0) {
+    for (int waited = 0; waited < 2000 && !took; waited += 50) {
+      if (self().pid == 1) poll_children_status();
+      took = room();
+      if (!took) {
+        struct timespec ts = {0, 50 * 1000 * 1000};
+        nanosleep(&ts, nullptr);
+      }
+    }
+  }
+  mark(false);
+  if (!took) give_restore_place();
+  return took;
+}
+
+void give_restore_place() {
+  shm::Hold h(g->lock);
+  if (g->restoring > 0) --g->restoring;
 }
 
 }  // namespace idroid::proc

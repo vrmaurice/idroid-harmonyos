@@ -200,6 +200,15 @@ void install_seccomp();
 // A new program: its counts of recovered calls start again (exec maps a written cache again).
 void fpac_after_exec();
 
+// The guest-signal sections of a swap record (SIGS, THRD, TTLS), for a real swap. The load
+// puts back dispositions and pending signals and reads the threads (a restore recreates them).
+namespace swaprec { class Writer; }
+struct SwapThreads {
+  int standing = 0, dormant = 0, without_fp = 0;
+};
+void signals_swap_save(swaprec::Writer& w);
+bool signals_swap_load(const uint8_t* rec, size_t n, char* why, size_t len, SwapThreads* threads);
+
 }  // namespace idroid
 
 // regs: x0..x7, sp, pc, x18

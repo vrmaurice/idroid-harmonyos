@@ -148,6 +148,7 @@ bool take(Image& img, char* why, size_t why_len) {
   for (const MapLine& m : read_smaps()) {
     if (!vm::in_guest(m.lo)) continue;
     const uint64_t hi = std::min(m.hi, vm::guest_hi());
+    if (vm::overlaps_host_hole(m.lo, hi - m.lo)) continue;  // the host's ([vdso] on some kernels)
     Region r{};
     r.lo = m.lo, r.hi = hi, r.offset = m.offset, r.inode = m.inode, r.prot = m.prot;
     r.memfd = r.path = -1;
@@ -290,6 +291,36 @@ bool take(Image& img, char* why, size_t why_len) {
   w.end();
   img.memr = w.bytes();
   return true;
+}
+
+bool parse(const uint8_t* rec, size_t n, Image& img, uint32_t* memfds) {
+  img.table.clear(), img.lists.clear(), img.paths.clear();
+  swaprec::Reader r(rec, n);
+  uint64_t ps;
+  uint32_t npaths, nregions;
+  if (!r.open(swaprec::tag("MEMR")) || !r.get(ps) || ps != static_cast<uint64_t>(sysconf(_SC_PAGESIZE)) ||
+      !r.get(npaths) || npaths > 65536)
+    return false;
+  for (uint32_t i = 0; i < npaths; ++i) {
+    uint32_t len;
+    if (!r.get(len) || len > 4096) return false;
+    std::string p(len, '\0');
+    if (!r.get(p.data(), len)) return false;
+    img.paths.push_back(std::move(p));
+  }
+  if (!r.get(nregions) || nregions > 65536) return false;
+  for (uint32_t i = 0; i < nregions; ++i) {
+    Region g;
+    if (!r.get(g) || g.hi <= g.lo || (g.hi - g.lo) / ps < g.npages ||
+        (g.path >= 0 && static_cast<uint32_t>(g.path) >= npaths))
+      return false;
+    std::vector<uint32_t> pages(g.npages);
+    if (!r.get(pages.data(), pages.size() * sizeof(uint32_t))) return false;
+    img.table.push_back(g);
+    img.lists.push_back(std::move(pages));
+  }
+  img.regions = img.table.size();
+  return r.get(*memfds);
 }
 
 size_t check(const Image& img, char* first_bad, size_t len) {

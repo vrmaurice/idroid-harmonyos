@@ -2064,7 +2064,7 @@ struct KqRec {
   int32_t wl_qos;
 };
 
-void swap_save(swaprec::Writer& w) {
+void kevent_save(swaprec::Writer& w) {
   w.begin(swaprec::tag("KEVT"));
   w.put(g_knote_end);
   w.put(g_kq_end);
@@ -2114,7 +2114,7 @@ void swap_save(swaprec::Writer& w) {
 
 // Forgets every kqueue and knote, keeping their descriptors and epoll registrations (in place
 // they stay the process's; a new process gets them handed over).
-void swap_tear_down() {
+void kevent_tear_down() {
   for (int k = 0; k < g_knote_end; ++k) {
     g_knotes[k] = {};
     g_wl_waiters[k] = 0;
@@ -2140,7 +2140,10 @@ void swap_tear_down() {
   g_ntimer_knotes = 0;
 }
 
-bool swap_restore(swaprec::Reader& r, char* why, size_t why_len) {
+// g_threads_started comes back as it was written: it says that the process had its threads
+// (and an epoll descriptor, which a swap hands over by number), which whoever restores the
+// process starts again; nothing here starts a thread.
+bool kevent_restore(swaprec::Reader& r, char* why, size_t why_len) {
   auto fail = [&](const char* what) {
     snprintf(why, why_len, "%s", what);
     return false;
@@ -2201,20 +2204,36 @@ bool swap_restore(swaprec::Reader& r, char* why, size_t why_len) {
   return true;
 }
 
+// Under the kevent lock: forgets every kqueue and knote and rebuilds them from the record.
+bool kevent_load(const uint8_t* rec, size_t n, char* why, size_t why_len) {
+  kevent_tear_down();
+  swaprec::Reader r(rec, n);
+  return kevent_restore(r, why, why_len);
+}
+
 }  // namespace
+
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  KevHold h;
+  kevent_save(w);
+  return true;
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  KevHold h;
+  return kevent_load(rec, n, why, len);
+}
 
 swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"kevent", false, 0, ""};
   KevHold h;
   const size_t at = w.size();
-  swap_save(w);
+  kevent_save(w);
   t.bytes = w.size() - at;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
-  swap_tear_down();
-  swaprec::Reader r(first);
-  if (!swap_restore(r, t.why, sizeof t.why)) return t;
+  if (!kevent_load(first.data(), first.size(), t.why, sizeof t.why)) return t;
   swaprec::Writer again;
-  swap_save(again);
+  kevent_save(again);
   if (again.bytes() != first) {
     snprintf(t.why, sizeof t.why, "differs after rebuilding");
     return t;

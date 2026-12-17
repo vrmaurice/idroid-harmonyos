@@ -2114,7 +2114,42 @@ void memobj_save(swaprec::Writer& w) {
   w.put(notes);
   w.end();
 }
+
+// Under g_local_lock: the mappings, the counts and the region notes, each replaced.
+bool memobj_load(const uint8_t* rec, size_t size, char* why, size_t len) {
+  memset(g_local, 0, sizeof(LocalMap) * static_cast<size_t>(g_local_used));
+  g_local_used = 0;
+  RegionNotes::Snapshot none;
+  memset(&none, 0, sizeof none);
+  g_regions.restore(none);
+  swaprec::Reader r(rec, size);
+  int n;
+  uint32_t local_count, cow_count;
+  RegionNotes::Snapshot notes;
+  if (!r.open(swaprec::tag("MOBJ")) || !r.get(n) || n < 0 || n > kLocalMaps ||
+      !r.get(g_local, sizeof(LocalMap) * static_cast<size_t>(n)) || !r.get(local_count) || !r.get(cow_count) ||
+      !r.get(notes)) {
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  g_local_used = n;
+  g_local_count.store(local_count);
+  g_cow_count.store(cow_count);
+  g_regions.restore(notes);
+  return true;
+}
 }  // namespace
+
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  LocalGuard hold;
+  memobj_save(w);
+  return true;
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  LocalGuard hold;
+  return memobj_load(rec, n, why, len);
+}
 
 swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"memobj", false, 0, ""};
@@ -2123,26 +2158,7 @@ swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   memobj_save(w);
   t.bytes = w.size() - at;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
-  const int used = g_local_used;
-  memset(g_local, 0, sizeof(LocalMap) * static_cast<size_t>(used));
-  g_local_used = 0;
-  RegionNotes::Snapshot none;
-  memset(&none, 0, sizeof none);
-  g_regions.restore(none);
-  swaprec::Reader r(first);
-  int n;
-  uint32_t local_count, cow_count;
-  RegionNotes::Snapshot notes;
-  if (!r.open(swaprec::tag("MOBJ")) || !r.get(n) || n < 0 || n > kLocalMaps ||
-      !r.get(g_local, sizeof(LocalMap) * static_cast<size_t>(n)) || !r.get(local_count) || !r.get(cow_count) ||
-      !r.get(notes)) {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
-  }
-  g_local_used = n;
-  g_local_count.store(local_count);
-  g_cow_count.store(cow_count);
-  g_regions.restore(notes);
+  if (!memobj_load(first.data(), first.size(), t.why, sizeof t.why)) return t;
   swaprec::Writer again;
   memobj_save(again);
   if (again.bytes() != first) {

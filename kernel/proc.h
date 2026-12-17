@@ -3,6 +3,7 @@
 // Guest processes: one host process each. The process table lives in the shared arena;
 // guest pids are this kernel's own (launchd is 1), mapped to host pids.
 #pragma once
+#include <sys/types.h>
 #include <cstddef>
 #include <cstdint>
 
@@ -18,6 +19,9 @@ void init_first(int32_t pid);
 // (0 = unlimited, the default on standard Android).
 void set_max_procs(int n);
 int32_t self_pid();
+pid_t fork_for_restore();
+bool take_restore_place(int32_t keep_pid);  // false: no room in the process budget
+void give_restore_place();
 
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").

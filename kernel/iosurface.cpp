@@ -1207,7 +1207,45 @@ void ios_save(swaprec::Writer& w) {
   w.put(g_local.data(), n * sizeof(Local));
   w.end();
 }
+
+// Under g_local_lock: one mapping in the GPU host's surface RAM rules a swap out.
+bool ios_check(char* why, size_t len) {
+  for (const Local& l : g_local)
+    if (l.in_ram) {
+      snprintf(why, len, "maps the GPU host's surface RAM");
+      return false;
+    }
+  return true;
+}
+
+// Under g_local_lock: the mappings, replaced.
+bool ios_load(const uint8_t* rec, size_t size, char* why, size_t len) {
+  g_local.clear();
+  swaprec::Reader r(rec, size);
+  uint64_t n;
+  if (!r.open(swaprec::tag("IOSF")) || !r.get(n) || n > 65536) {
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  g_local.resize(n);
+  if (!r.get(g_local.data(), n * sizeof(Local))) {
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  return true;
+}
 }  // namespace
+
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  ios_save(w);
+  return ios_check(why, len);
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  return ios_load(rec, n, why, len);
+}
 
 swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"iosurface", false, 0, ""};
@@ -1215,24 +1253,9 @@ swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   const size_t at = w.size();
   ios_save(w);
   t.bytes = w.size() - at;
-  for (const Local& l : g_local)
-    if (l.in_ram) {
-      snprintf(t.why, sizeof t.why, "maps the GPU host's surface RAM");
-      return t;
-    }
+  if (!ios_check(t.why, sizeof t.why)) return t;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
-  g_local.clear();
-  swaprec::Reader r(first);
-  uint64_t n;
-  if (!r.open(swaprec::tag("IOSF")) || !r.get(n) || n > 65536) {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
-  }
-  g_local.resize(n);
-  if (!r.get(g_local.data(), n * sizeof(Local))) {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
-  }
+  if (!ios_load(first.data(), first.size(), t.why, sizeof t.why)) return t;
   swaprec::Writer again;
   ios_save(again);
   if (again.bytes() != first) {

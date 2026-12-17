@@ -14,6 +14,7 @@
 #include <string>
 
 #include "battery.h"
+#include "swap_in.h"
 #include "compat/host_caps.h"
 #include "compat/host_probe.h"
 #include "darwin.h"
@@ -249,6 +250,7 @@ int main(int argc, char** argv) {
   proc::init_first(first_pid);
   if (max_procs > 0) proc::set_max_procs(max_procs);
   fileport::init();
+  swapin::init();
   memobj::init();
   iosurface::init();
   iokit::init_input();

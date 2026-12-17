@@ -419,6 +419,10 @@ bool ro_cache_writes(Range* out, int max, int* n) {
   return ok;
 }
 
+// In a child forked from a multithreaded process (swap_in.cpp's restore child): the lock may be
+// another thread's, which the child has not.
+void reset_lock_after_fork() { g_lock.clear(std::memory_order_release); }
+
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
 void clear_ro_cache_dirty() {
   g_ro_dirty.store(false, std::memory_order_relaxed);
@@ -937,35 +941,36 @@ void vm_save(swaprec::Writer& w) {
   }
   w.end();
 }
-}  // namespace
 
-swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
-  swaprec::RoundTrip t{"vm", false, 0, ""};
-  while (g_lock.test_and_set(std::memory_order_acquire)) {}
-  struct Release {
-    ~Release() { g_lock.clear(std::memory_order_release); }
-  } release;
-  const size_t at = w.size();
-  vm_save(w);
-  t.bytes = w.size() - at;
-  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
-  // Tear down: only the bitmap's words that are set (writing all of it would make every page
-  // of it this process's own), the cursors and the counts.
+// Under g_lock. Tears down only the bitmap's words that are set (writing all of it would make
+// every page of it this process's own), the cursors and the counts, and rebuilds them with the
+// read-only cache ranges and the host holes. The guest range is the boot's, the same in every
+// process: one that differs refuses the record.
+bool vm_load(const uint8_t* rec, size_t size, char* why, size_t len) {
   constexpr uint32_t kWords = kMaxPages / 64;
   for (uint32_t i = 0; i < kWords; ++i)
     if (g_bits[i]) g_bits[i] = 0;
   g_alloc_cur = g_heap_cur = 0;
   g_used_pages.store(0);
-  swaprec::Reader r(first);
+  swaprec::Reader r(rec, size);
   VmHead h;
   auto bad = [&] {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
+    snprintf(why, len, "unreadable");
+    return false;
   };
   if (!r.open(swaprec::tag("VMAP")) || !r.get(h) || h.nro < 0 || h.nro > kMaxRoRanges || h.nholes < 0 ||
       h.nholes > kMaxHostHoles || !r.get(g_ro_ranges, sizeof(Range) * static_cast<size_t>(h.nro)) ||
       !r.get(g_host_holes, sizeof(Range) * static_cast<size_t>(h.nholes)))
     return bad();
+  if (h.guest_hi != g_guest_hi) {
+    snprintf(why, len, "another guest range");
+    return false;
+  }
+  g_nro_ranges = h.nro;
+  g_ro_lo = h.ro_lo;
+  g_ro_hi = h.ro_hi;
+  g_ro_dirty.store(h.ro_dirty);
+  g_nhost_holes = h.nholes;
   g_alloc_cur = h.alloc_cur;
   g_heap_cur = h.heap_cur;
   g_used_pages.store(h.used_pages);
@@ -977,6 +982,29 @@ swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
     if (!r.get(i) || !r.get(count) || i >= kWords || count > kWords - i || !r.get(bits)) return bad();
     for (uint32_t m = 0; m < count; ++m) g_bits[i + m] = bits;
   }
+  return true;
+}
+}  // namespace
+
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  Guard hold;
+  vm_save(w);
+  return true;
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  Guard hold;
+  return vm_load(rec, n, why, len);
+}
+
+swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"vm", false, 0, ""};
+  Guard hold;
+  const size_t at = w.size();
+  vm_save(w);
+  t.bytes = w.size() - at;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  if (!vm_load(first.data(), first.size(), t.why, sizeof t.why)) return t;
   swaprec::Writer again;
   vm_save(again);
   if (again.bytes() != first) {

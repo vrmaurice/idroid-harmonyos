@@ -369,7 +369,35 @@ Steps, each tested on the phone (or emulator) before the next:
    launchd: 13 MB.
 2. **Dry-run restore:** the memfds and fds go to launchd's process, which forks a child that
    rebuilds everything and checks it (record bytes, page hashes), then exits silently. The
-   original keeps running throughout.
+   original keeps running throughout. *Written (kernel/swap_in.cpp):*
+   - every module's round trip is split into `swap_save` and `swap_load` (swap_record.h);
+     `build_record` writes them all, the guest-signal sections and MEMR;
+   - the swapping process listens on an abstract SOCK_SEQPACKET socket under a name of its
+     own and leaves a request in the arena; the swapper connects, reads the hello and answers
+     "go" (a process that hears nothing in 3 s gives up and thaws). Then come its descriptors
+     (number, file identity, close-on-exec), its memfds and a record memfd. Not inherited
+     sockets: on the phone (HongMeng kernel, Linux interface) a socketpair every process holds
+     stopped delivering once children closed their copies, and `pidfd_getfd` answers ENOSYS in
+     launchd's process although the app's probe reports it working;
+   - the swapper thread in launchd's process forks a restore child (`fork_for_restore`, as a
+     spawn forks), which parks what it received above the process's highest descriptor, closes
+     launchd's own, puts the process's back at their numbers, unmaps launchd's guest memory
+     but for the cache ranges the process keeps, maps the process's regions, installs the
+     commpage, loads every section, then checks memory hashes, file identities and every
+     section written again, and answers over the session socket;
+   - the restore child answers instead of exiting with a status, since launchd's process may
+     reap it with `waitpid(-1)`; the swapper ends a child that hangs for 8 s;
+   - the restore child runs the resets a spawn's child runs (workqueue, kevent, IOSurface,
+     IOKit, sync locks, vm's lock) before the descriptors come back: one hung on the
+     workqueue lock another thread of launchd's process held at the fork;
+   - a restore child is a host process the host's cap counts: it claims a place in the
+     budget (`restoring`, counted by `count_live_procs`) before it is forked and, with none
+     free, makes room as a spawn at the cap does, never shedding the process being swapped
+     (`swap_keep`). A real swap needs no extra place: the swapped process frees its own.
+   *Result on the phone (targeted drills, `devlink.py drill --only NAME`):* powerd,
+   containermanagerd and tccd (and xpcproxy) rebuilt and checked in full: 239–260 regions,
+   27–35 descriptors, 13 sections, about 150 ms each. Most other tries found no place the
+   budget would shed at that moment.
 3. **Real swap:** the original exits silently and the restored process resumes. Test: swap a
    quiet daemon out and back in on request, then check that it keeps answering.
 

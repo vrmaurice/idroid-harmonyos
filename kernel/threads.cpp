@@ -561,7 +561,52 @@ void wq_save(swaprec::Writer& w) {
   w.put(g_pending, sizeof(Request) * static_cast<size_t>(g_npending));
   w.end();
 }
+
+// Whether two WORK sections agree in what a record restores (the registration and the waiting
+// requests), the workers' counts aside: those are the threads', which come back on their own.
 }  // namespace
+
+bool swap_same_work(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  WqHead x, y;
+  swaprec::Reader ra(a), rb(b);
+  if (!ra.open(swaprec::tag("WORK")) || !rb.open(swaprec::tag("WORK")) || !ra.get(x) || !rb.get(y)) return false;
+  if (memcmp(&x.reg, &y.reg, sizeof x.reg) != 0 || x.npending != y.npending || ra.left() != rb.left()) return false;
+  std::vector<uint8_t> pa(ra.left()), pb(rb.left());
+  return ra.get(pa.data(), pa.size()) && rb.get(pb.data(), pb.size()) && pa == pb;
+}
+
+namespace {
+
+// Under g_wq_lock: the registration and the waiting requests, what a new process gets from the
+// record alone. The counts of workers (idle, busy, the manager's, kevent requests) are the
+// threads', which come back on their own and count themselves.
+bool wq_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  g_reg = {};
+  for (int i = 0; i < g_npending; ++i) g_pending[i] = {};
+  g_npending = 0;
+  swaprec::Reader r(rec, n);
+  WqHead h;
+  if (!r.open(swaprec::tag("WORK")) || !r.get(h) || h.npending < 0 || h.npending > kMaxPending ||
+      !r.get(g_pending, sizeof(Request) * static_cast<size_t>(h.npending))) {
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  g_reg = h.reg;
+  g_npending = h.npending;
+  return true;
+}
+}  // namespace
+
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  Hold hold(g_wq_lock);
+  wq_save(w);
+  return true;
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  Hold hold(g_wq_lock);
+  return wq_load(rec, n, why, len);
+}
 
 swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"workq", false, 0, ""};
@@ -571,18 +616,7 @@ swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   t.bytes = w.size() - at;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
   // Tear down what a new process would get from the record alone, and rebuild it.
-  g_reg = {};
-  for (int i = 0; i < g_npending; ++i) g_pending[i] = {};
-  g_npending = 0;
-  swaprec::Reader r(first);
-  WqHead h;
-  if (!r.open(swaprec::tag("WORK")) || !r.get(h) || h.npending < 0 || h.npending > kMaxPending ||
-      !r.get(g_pending, sizeof(Request) * static_cast<size_t>(h.npending))) {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
-  }
-  g_reg = h.reg;
-  g_npending = h.npending;
+  if (!wq_load(first.data(), first.size(), t.why, sizeof t.why)) return t;
   swaprec::Writer again;
   wq_save(again);
   if (again.bytes() != first) {

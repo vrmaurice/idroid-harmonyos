@@ -61,8 +61,8 @@ inline bool is_plain(uint32_t w) {
 struct CodeRanges {
   struct Range { uint64_t lo, hi; };
   static constexpr int kMax = 2048;
+  int count = 0;  // first: a swap record keeps the struct up to the last range in use
   Range ranges[kMax];
-  int count = 0;
 
   bool contains(uint64_t pc) const {
     for (int i = 0; i < count; ++i)

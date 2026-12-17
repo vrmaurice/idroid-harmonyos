@@ -164,7 +164,38 @@ void battery_save(swaprec::Writer& w) {
   w.put(g_clients.data(), g_clients.size() * sizeof(Client));
   w.end();
 }
+
+// Under g_clients_lock. g_watching comes back as it was written: it says that the process had
+// a watcher, which whoever restores the process starts again (swap_load starts no thread).
+bool battery_load(const uint8_t* rec, size_t size, char* why, size_t len) {
+  g_clients.clear();
+  swaprec::Reader r(rec, size);
+  bool watching;
+  uint32_t n;
+  if (!r.open(swaprec::tag("BATT")) || !r.get(watching) || !r.get(n) || n > 65536) {
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  g_clients.resize(n);
+  if (!r.get(g_clients.data(), n * sizeof(Client))) {
+    snprintf(why, len, "unreadable");
+    return false;
+  }
+  g_watching = watching;
+  return true;
+}
 }  // namespace
+
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  std::lock_guard<std::mutex> hold(g_clients_lock);
+  battery_save(w);
+  return true;
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  std::lock_guard<std::mutex> hold(g_clients_lock);
+  return battery_load(rec, n, why, len);
+}
 
 swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   swaprec::RoundTrip t{"battery", false, 0, ""};
@@ -173,19 +204,10 @@ swaprec::RoundTrip swap_round_trip(swaprec::Writer& w) {
   battery_save(w);
   t.bytes = w.size() - at;
   std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
-  g_clients.clear();
-  swaprec::Reader r(first);
-  bool watching;
-  uint32_t n;
-  if (!r.open(swaprec::tag("BATT")) || !r.get(watching) || !r.get(n) || n > 65536) {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
-  }
-  g_clients.resize(n);
-  if (!r.get(g_clients.data(), n * sizeof(Client))) {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
-  }
+  const bool watching = g_watching;
+  const bool loaded = battery_load(first.data(), first.size(), t.why, sizeof t.why);
+  g_watching = watching;  // (the thread is this process's: in place it keeps running)
+  if (!loaded) return t;
   swaprec::Writer again;
   battery_save(again);
   if (again.bytes() != first) {

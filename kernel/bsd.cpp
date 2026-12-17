@@ -2456,33 +2456,19 @@ bool bsd_save(swaprec::Writer& w, char* why, size_t why_len) {
   if (waiters) snprintf(why, why_len, "a thread waits on an rwlock");
   return !waiters;
 }
-}  // namespace
 
-swaprec::RoundTrip bsd_swap_round_trip(swaprec::Writer& w) {
-  swaprec::RoundTrip t{"psynch", false, 0, ""};
-  ulock_waiters_lock();
-  rw_table_lock();
-  struct Unlock {
-    ~Unlock() {
-      rw_table_unlock();
-      g_ulock_waiters_lock.store(0, std::memory_order_release);
-    }
-  } unlock;
-  const size_t at = w.size();
-  const bool clean = bsd_save(w, t.why, sizeof t.why);
-  t.bytes = w.size() - at;
-  if (!clean) return t;
-  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+// Under the ulock and rwlock table locks: the three tables, replaced.
+bool bsd_load(const uint8_t* rec, size_t size, char* why, size_t why_len) {
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
   }
   for (auto& u : g_ulock_waiters) u = {0, 0};
   for (auto& q : g_rw_queues) q = RwQueue{};
-  swaprec::Reader r(first);
+  swaprec::Reader r(rec, size);
   auto bad = [&] {
-    snprintf(t.why, sizeof t.why, "unreadable");
-    return t;
+    snprintf(why, why_len, "unreadable");
+    return false;
   };
   int32_t n;
   if (!r.open(swaprec::tag("BSDS")) || !r.get(n)) return bad();
@@ -2515,6 +2501,44 @@ swaprec::RoundTrip bsd_swap_round_trip(swaprec::Writer& w) {
     d.prepost_sseq = q.prepost_sseq;
     d.used_at = q.used_at;
   }
+  return true;
+}
+
+struct BsdHold {
+  BsdHold() {
+    ulock_waiters_lock();
+    rw_table_lock();
+  }
+  ~BsdHold() {
+    rw_table_unlock();
+    g_ulock_waiters_lock.store(0, std::memory_order_release);
+  }
+  BsdHold(const BsdHold&) = delete;
+  BsdHold& operator=(const BsdHold&) = delete;
+};
+}  // namespace
+
+namespace bsd_swap {
+bool swap_save(swaprec::Writer& w, char* why, size_t len) {
+  BsdHold hold;
+  return bsd_save(w, why, len);
+}
+
+bool swap_load(const uint8_t* rec, size_t n, char* why, size_t len) {
+  BsdHold hold;
+  return bsd_load(rec, n, why, len);
+}
+}  // namespace bsd_swap
+
+swaprec::RoundTrip bsd_swap_round_trip(swaprec::Writer& w) {
+  swaprec::RoundTrip t{"psynch", false, 0, ""};
+  BsdHold hold;
+  const size_t at = w.size();
+  const bool clean = bsd_save(w, t.why, sizeof t.why);
+  t.bytes = w.size() - at;
+  if (!clean) return t;
+  std::vector<uint8_t> first(w.bytes().begin() + static_cast<long>(at), w.bytes().end());
+  if (!bsd_load(first.data(), first.size(), t.why, sizeof t.why)) return t;
   swaprec::Writer again;
   char why2[96];
   bsd_save(again, why2, sizeof why2);
