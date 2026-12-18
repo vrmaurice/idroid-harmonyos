@@ -171,7 +171,7 @@ final class DevLink {
      * Installs the computer's APK if it is not this one (on the caller's thread; the phone
      * asks the user to confirm). `always`: even when it is the same.
      */
-    static void update(Activity a, boolean always) {
+    static synchronized void update(Activity a, boolean always) {
         String h = host(a);
         if (h == null) return;
         try {
@@ -197,6 +197,8 @@ final class DevLink {
         }
     }
 
+    private static volatile long lastInstallMs;  // elapsedRealtime of the last install session, or 0
+
     private static void install(Activity a, File apk) throws IOException {
         if (Build.VERSION.SDK_INT >= 26 && !a.getPackageManager().canRequestPackageInstalls()) {
             // Once: the phone's own switch, "install unknown apps" for iDroid.
@@ -209,6 +211,19 @@ final class DevLink {
             return;
         }
         PackageInstaller pi = a.getPackageManager().getPackageInstaller();
+        // One install at a time: a second session while the first one's prompt is up (the
+        // start-up check and an "update" command seconds apart) makes the phone's installer
+        // fail the prompt with "Parse error". Within two minutes of the last one, the newer
+        // request waits for that one; after that, sessions left behind are abandoned.
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (lastInstallMs != 0 && now - lastInstallMs < 120_000) {
+            Log.i(TAG, "devlink: an install is already waiting for its confirmation");
+            return;
+        }
+        for (PackageInstaller.SessionInfo old : pi.getMySessions()) {
+            try { pi.abandonSession(old.getSessionId()); } catch (RuntimeException ignored) { }
+        }
+        lastInstallMs = now;
         PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
                 PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         params.setAppPackageName(a.getPackageName());
@@ -231,9 +246,14 @@ final class DevLink {
                     int st = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
                     if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
                         Intent confirm = i.getParcelableExtra(Intent.EXTRA_INTENT);
-                        if (confirm != null) c.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        // A few seconds first: right after the commit the phone's installer at
+                        // times answers a good APK with "Parse error" (still taking the copy in?).
+                        if (confirm != null)
+                            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                                    () -> c.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)), 4000);
                         return;  // the next status comes when the user has answered
                     }
+                    lastInstallMs = 0;
                     Log.i(TAG, "devlink: install status " + st + " "
                             + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
                     try { app.unregisterReceiver(this); } catch (RuntimeException ignored) { }
@@ -271,6 +291,9 @@ final class DevLink {
                     else if (cmd.equals("drill")) LogShare.swapDrill(null);
                     else if (cmd.startsWith("drill ")) LogShare.swapDrill(cmd.substring(6).trim());
                     else if (cmd.startsWith("swap ")) LogShare.signalNamed(cmd.substring(5).trim(), 60);
+                    else if (cmd.equals("home") && a instanceof MainActivity) a.runOnUiThread(((MainActivity) a)::pressHome);
+                    else if (cmd.startsWith("budget ")) tuneBudget(a, cmd.substring(7).trim());
+                    else if (cmd.startsWith("restart ")) LogShare.signalNamed(cmd.substring(8).trim(), 9);
                     long now = android.os.SystemClock.uptimeMillis();
                     if (now - lastLive >= 20_000) {
                         lastLive = now;
@@ -287,6 +310,45 @@ final class DevLink {
         t.setDaemon(true);
         t.start();
         return t;
+    }
+
+    /**
+     * The process budget's knobs while iOS runs: budget.conf beside ikernel.log, which ikernel
+     * reads again once a second (proc.cpp, reload_budget_tune). "reset" removes it (the
+     * defaults); otherwise each "key=value" is set and the others kept.
+     */
+    static void tuneBudget(Context c, String args) {
+        File conf = new File(Kernel.home(c), "budget.conf");
+        if (args.equals("reset")) {
+            if (!conf.delete() && conf.exists()) Log.w(TAG, "devlink: cannot remove " + conf);
+            return;
+        }
+        java.util.LinkedHashMap<String, String> kv = new java.util.LinkedHashMap<>();
+        if (conf.isFile()) {
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(conf))) {
+                for (String line; (line = r.readLine()) != null; ) {
+                    int eq = line.indexOf('=');
+                    if (eq > 0) kv.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "devlink: cannot read " + conf + ": " + e);
+            }
+        }
+        for (String t : args.split("\\s+")) {
+            int eq = t.indexOf('=');
+            if (eq > 0) kv.put(t.substring(0, eq), t.substring(eq + 1));
+        }
+        StringBuilder out = new StringBuilder();
+        for (java.util.Map.Entry<String, String> e : kv.entrySet())
+            out.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+        File tmp = new File(conf.getPath() + ".tmp");
+        try (FileOutputStream o = new FileOutputStream(tmp)) {
+            o.write(out.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "devlink: cannot write " + tmp + ": " + e);
+            return;
+        }
+        if (!tmp.renameTo(conf)) Log.w(TAG, "devlink: cannot replace " + conf);
     }
 
     /** After an update installed through the link: iDroid opens again, booting iOS. */

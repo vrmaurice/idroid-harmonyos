@@ -332,6 +332,11 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** The phone's Home button, pressed once (the dev link's "home"). */
+    void pressHome() {
+        if (panel != null) panel.home();
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK

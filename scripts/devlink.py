@@ -22,6 +22,12 @@ this end asks of it.
       Swaps those processes out for real (process swapping, phase 3); they come back 10 s later.
       Asks the app for swap drills: every iOS process freezes all its threads, holds them
       2 s and thaws them (docs/process-swapping-plan.md, phase 1); ikernel.log says how.
+  scripts/devlink.py budget KEY=VALUE ... | reset
+      Sets the process budget's knobs while iOS runs (budget.conf, read once a second; see
+      docs/process-swapping-plan.md "Tuning the budget live"), then prints the values in
+      effect from the live log. "reset": the defaults.
+  scripts/devlink.py restart NAME
+      SIGKILLs the processes whose name contains NAME; launchd starts them again as needed.
   scripts/devlink.py shot
       The phone's screen, by hdc, to build/devlink/shot.jpeg.
   scripts/devlink.py push [--apk build/apk/idroid.apk]
@@ -222,6 +228,50 @@ def swap(args):
           flush=True)
 
 
+def taken(timeout=30):
+    end = time.time() + timeout
+    while os.path.exists(CMD) and time.time() < end:
+        time.sleep(0.5)
+    return not os.path.exists(CMD)
+
+
+def budget(args):
+    def tunings():
+        try:
+            with open(LIVE, errors="replace") as f:
+                return [l.strip() for l in f if "proc-budget: tuning" in l]
+        except OSError:
+            return []
+    before = len(tunings())
+    ask("budget " + " ".join(args.settings))
+    if not taken():
+        print("devlink: budget not taken (is the app open?)")
+        return 1
+    print("devlink: budget sent; waiting for ikernel to take it (the live log comes every 20 s)...", flush=True)
+    end = time.time() + 60
+    while time.time() < end:
+        time.sleep(2)
+        now = tunings()
+        if len(now) > before:
+            print(now[-1])
+            return 0
+    print("devlink: no new tuning line in the live log yet (an unchanged file is not reloaded)")
+    return 1
+
+
+def restart(args):
+    ask("restart " + args.name)
+    print("devlink: restart of *%s* %s" % (args.name, "taken" if taken() else "not taken (is the app open?)"))
+
+
+def home(args):
+    ask("home")
+    end = time.time() + 30
+    while os.path.exists(CMD) and time.time() < end:
+        time.sleep(0.5)
+    print("devlink: Home %s" % ("pressed" if not os.path.exists(CMD) else "not taken (is the app open?)"), flush=True)
+
+
 def probe(args):
     ask("probe")
     print("devlink: asked the app to run its probe; the report comes in about three minutes")
@@ -270,10 +320,15 @@ def main():
     d.add_argument("--only", default="", help="drill only the processes whose name contains this")
     sw = sub.add_parser("swap")
     sw.add_argument("--only", required=True, help="swap out the processes whose name contains this")
+    sub.add_parser("home")
+    b = sub.add_parser("budget")
+    b.add_argument("settings", nargs="+", help="KEY=VALUE ... or reset")
+    r = sub.add_parser("restart")
+    r.add_argument("name", help="SIGKILL the processes whose name contains this")
     u = sub.add_parser("push")
     u.add_argument("--apk", default=os.path.join(ROOT, "build", "apk", "idroid.apk"))
     args = p.parse_args()
-    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill, "swap": swap}[args.what](args) or 0
+    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill, "swap": swap, "home": home, "budget": budget, "restart": restart}[args.what](args) or 0
 
 
 if __name__ == "__main__":

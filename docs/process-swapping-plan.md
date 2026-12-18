@@ -480,3 +480,130 @@ not looked into: the touch path, not swapping.
 GPU-host hosts (no swapping of GPU clients), macOS guests, and running more than one guest in
 a host process. The last is ruled out because every iOS process needs its own copy of the
 shared cache's writable data at the same addresses.
+
+## Opening apps (2026-12-18)
+
+Apps opened from the Home Screen were killed by RunningBoard about 20 s later (0x8badf00d,
+"scene-create watchdog transgression ... exhausted real (wall clock) time allowance of 19.55
+seconds"): with the host's 29 processes all taken, the services an app needs at launch
+(fontservicesd, mobilegestalt, ...) waited for a slot, and a daemon started for the app was
+killed again 2 s later. Changes:
+- RunningBoard's watchdog terminations (namespace 10, code 0x8badf00d) are not enforced, as
+  under a debugger; other terminations are. Every guest-to-guest SIGKILL is logged with its
+  sender.
+- An app being opened (and for 2 minutes after) counts with SpringBoard and backboardd as a
+  process the person waits on: services it waits for start first, daemons answering it are kept.
+- An app spawn makes room at once and keeps trying for 10 s instead of being deferred.
+- When the person waits, idle core daemons and background apps (all but launchd, runningboardd,
+  logd, SpringBoard, backboardd and the app) may be swapped out (tier 4), never killed; a daemon
+  in its cooldown may be swapped out; a daemon SpringBoard, backboardd or the app messaged in the
+  last 20 s (ipc: Task::vip_in_ns) may be swapped out but not killed.
+
+Result on the phone: Settings opens and stays open (main list drawn, still up 90 s later). The
+run had 102 swap-outs (distnoted, usermanagerd, containermanagerd, cfprefsd, notifyd, PosterBoard,
+securityd, lsd, keybagd, InputUI among them), 97 back in, no failed restore, no fault, no crash.
+Only Settings was tried.
+
+### Five apps in a row (2026-12-18, later)
+
+With a dev-link `home` command (DevLink "home" presses the Home button through the panel link),
+Settings, Notes, Clock, Calendar and Photos were opened one after another, 50 s each. Only Clock
+opened (twice, two builds); the others hit RunningBoard's scene-create watchdog at 20 s, and
+skipping the kill does not save them: SpringBoard gives the launch up and shows the Home Screen
+again (Notes then crashed, SIGSEGV in the guest). The first Settings success was at the edge.
+
+What the apps wait on (logged at the watchdog: messages they sent that nobody has received):
+services launchd holds unstarted for want of a slot (profiled, accountsd, mobileactivationd,
+AppSSODaemon, FileProvider, systemstatusd, ... queued 17-66 s), daemons swapped out and waiting
+for a slot to come back, and their own main-thread ports (blocked on those). The host's 29
+processes are taken by ~22 that stay plus a churn of ~20 services that each want one (333 kills,
+154 swaps in 15 minutes). Budget priorities alone cannot fit an app's launch set into that.
+
+Tried, kept: a swapped process wanted by SpringBoard/backboardd/the app gets room as they do;
+spawns they wait for retry for 3 s; a daemon they messaged in the last 20 s is neither killed nor
+swapped out.
+
+Seen once each, not looked into: chronod host SIGSEGV in kevent::workloop_collect (memcpy to a
+bogus event list, 0x86b80) right after a swap attempt thawed it with 4 rewound threads.
+
+### Fewer launchd jobs (2026-12-18, morning)
+
+The constrained prune list (tools/fwprep/launchd.go, stamp constrained-v6) now also leaves out
+findmybeaconingd, captiveagent and AppSSODaemon (gone from the boot log) and names
+WiFiCloudAssetsXPCService, which still starts: it is an XPC service inside WiFiPolicy.framework,
+not a launchd job, so the prune does not reach it. Most other churners were disabled before and
+re-enabled for cause (launchdReenabledLabels). The five-app run afterwards was no better: only
+Clock opened, 8 watchdogs (7 before), 333 kills, 151 swaps, 919 deferred spawns (867 before).
+Removing services one by one is too small a lever; each app's launch set still does not fit.
+
+### What the apps' main threads wait on (2026-12-18, afternoon)
+
+At the watchdog, ikernel now sends the app kDumpSignal, and the thread dump names each frame
+from the shared cache's symbol tables (image`symbol+offset; local symbols read <redacted>).
+In the run (Settings, Notes, Calendar did not open; 704 deferred spawns, 803 "making room"):
+
+- Settings: main thread in SiriSetup -> AssistantServices -> xpc_connection_resume, a
+  synchronous message to launchd (pid 1), which had 7 messages queued and had not answered.
+- Notes: main thread in container_create_or_lookup_app_group_path_by_app_group_identifier,
+  a synchronous XPC call to containermanagerd that nobody had received for 23 s.
+- Calendar: main thread in EventKit, a synchronous XPC reply wait on a service still in
+  xpcproxy (pid 38), i.e. one launchd was still starting.
+
+Common cause: launchd makes room in its own spawn call. ensure_proc_budget_before_spawn
+runs shed_for_proc_budget, whose swap-out waits up to 1.5 s for the victim, up to 15
+rounds for a spawn SpringBoard waits on (50 for an app). While launchd sits in that call it
+neither answers lookups nor starts the services the app's synchronous calls wait on, so one
+slow slot holds up every launch behind it. Freeing more slots will not fix this; launchd has
+to stop waiting in posix_spawn (make room asynchronously, or let a spawn start as a process
+that waits for its slot outside launchd, like a swapped-out one being restored).
+
+### launchd stops waiting for slots (2026-12-18, afternoon)
+
+- try_swap_out no longer waits (it was up to 1.5 s a round): the process is asked and counts
+  as being shed (budget_shed_ns, swap_asked_ns) until it is out (swap_mark_out), stays
+  (swap_note_refused) or has not answered in swap_answer_ms.
+- ensure_proc_budget_before_spawn waits for a slot only while something is on its way out,
+  and only so long: an app 3 s, a spawn SpringBoard/backboardd/the app waits on 0.6 s, one
+  with messages waiting 0.3 s, others not at all; then the spawn is deferred and launchd tries
+  it again. Spawns that waited 200 ms or more are logged ("waited N ms for a slot").
+  Measured: launchd's time in those waits fell from 301 s to 75 s in a 15-minute run.
+- The programs every app calls while it opens (notifyd, configd, cfprefsd, distnoted, lsd,
+  containermanagerd, usermanagerd, securityd, trustd, iconservicesagent, tccd, profiled,
+  fontservicesd, pasteboardd, MobileGestaltHelper) are not swapped out for an app: each was
+  wanted back by that app seconds later.
+
+After this the apps' main threads no longer wait on launchd but on services that have no slot
+(IconServices, containermanagerd, notifyd swapped out, the pasteboard): the 29 slots are still
+too few for an app's launch set.
+
+### Tuning the budget live
+
+The budget's knobs live in the arena (BudgetTune) and can change while iOS runs: launchd's
+process reads budget.conf beside ikernel.log once a second and logs "proc-budget: tuning now
+(gen N): ..." with every value in effect; every process reads them. From the Mac:
+
+    python3 -I scripts/devlink.py budget wait_app_ms=5000 keep=notifyd,cfprefsd,lsd
+    python3 -I scripts/devlink.py budget swap_core=0
+    python3 -I scripts/devlink.py budget reset          # the defaults
+    python3 -I scripts/devlink.py restart iconservicesagent   # SIGKILL: launchd starts it again
+
+Knobs: wait_app_ms, wait_vip_ms, wait_demand_ms, swap_answer_ms, swap_after_s, app_vip_s,
+served_vip_s, cooldown_base_ms, swap_core (0/1), keep and spare (comma lists, "-" for none;
+spare: never shed, and their spawns make room as the app's do). budget.conf
+stays across boots until `budget reset`. Code changes still need a rebuild and a boot: every
+iOS process is a fork of launchd's process and runs the ikernel it booted with.
+
+### Results with the spare list (2026-12-18, evening)
+
+Same five apps, one boot (version 533, tuning at its defaults):
+
+| run | opened | kills | swaps | watchdogs on apps |
+|---|---|---|---|---|
+| before launchd stopped waiting | Clock | 333 | 151 | Settings, Notes, Calendar, Photos |
+| launchd waits only while something ends, keep list | Photos | 236 | 133 | Settings, Notes, Calendar |
+| + spare (pkd, iconservicesagent, containermanagerd) | Settings, Notes, Clock | 186 | 106 | Notes (once), Photos |
+
+Calendar's own spawn then found no slot in its 3 s: every candidate had messages waiting, among
+them Spotlight and Settings, apps no longer in front. Next: an app the person has left is
+swapped out for the one being opened even with messages waiting (they wait for it, not it for
+them); Photos' main thread waits on a lock in PhotoLibraryServicesCore (assetsd).

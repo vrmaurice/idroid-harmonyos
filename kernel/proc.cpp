@@ -138,6 +138,8 @@ struct Proc {
   int32_t swap_mem[kSwapMem];  // swapped out: the memobj entries it maps (mem-<id>), which
   int32_t nswap_mem;           // memobj's collector counts as mapped meanwhile
   int64_t swap_refused_ns; // when it last stayed after a swap-out request (the budget then kills)
+  int64_t swap_asked_ns;   // when the budget asked it to swap out and has not heard back (its
+                           // budget_shed_ns is set meanwhile: room being made, not to pick again)
 };
 
 // One program the process budget has shed (by path hash), kept in the arena so every host
@@ -160,6 +162,30 @@ struct BudgetWait {
 };
 constexpr int kBudgetWaits = 48;
 
+// The process budget's knobs, changeable while iOS runs (docs/process-swapping-plan.md, "Tuning
+// the budget live"): launchd's process reads budget.conf beside ikernel.log once a second
+// (reload_budget_tune) and every process reads these. Set by `devlink.py budget k=v ...`.
+struct BudgetTune {
+  uint32_t gen;                // bumped on every change
+  int32_t wait_app_ms;         // how long a spawn may wait for a slot: an app
+  int32_t wait_vip_ms;         //   a service SpringBoard, backboardd or the app waits on
+  int32_t wait_demand_ms;      //   a service with messages waiting
+  int32_t swap_answer_ms;      // a swap-out not done in this long: the process stays
+  int32_t swap_after_s;        // a process younger than this is not swapped out
+  int32_t app_vip_s;           // an app opened this long ago still counts as waited on
+  int32_t served_vip_s;        // a daemon messaged by one of those this recently is left alone
+  int32_t cooldown_base_ms;    // left alone this long after a first shed (doubling per strike)
+  int32_t swap_core;           // 1: core daemons and background apps may swap out for an app
+  char keep[640];              // never swapped out for an app (comma-separated program names)
+  char spare[640];             // never shed at all, and their spawns make room as the app's do
+};
+// What apps' main threads were found waiting on while these were killed or not let start:
+// PlugInKit's pkd (extension lookups), icons, data containers.
+const char kDefaultSpare[] = "pkd,iconservicesagent,containermanagerd,containermanagerd_system";
+const char kDefaultKeep[] =
+    "notifyd,configd,cfprefsd,distnoted,lsd,containermanagerd,containermanagerd_system,usermanagerd,"
+    "securityd,trustd,iconservicesagent,tccd,profiled,fontservicesd,pasteboardd,MobileGestaltHelper";
+
 struct Table {
   Transfers transfers;
   shm::Lock lock;
@@ -172,6 +198,7 @@ struct Table {
   int32_t restoring;               // under lock: restore children (swap_in.cpp), live processes too
   BudgetShed budget_shed[kBudgetShedHistory];  // under lock
   BudgetWait budget_wait[kBudgetWaits];        // under lock
+  BudgetTune tune;                             // written under lock, read without
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -392,10 +419,142 @@ void init_first(int32_t pid) {
   g_self = 0;
 }
 
+char g_tune_path[512];  // budget.conf beside ikernel.log (launchd's process reads it)
+
+void budget_tune_defaults(BudgetTune& t) {
+  const uint32_t gen = t.gen;
+  t = BudgetTune{};
+  t.gen = gen + 1;
+  t.wait_app_ms = 3000;
+  t.wait_vip_ms = 600;
+  t.wait_demand_ms = 300;
+  t.swap_answer_ms = 2000;
+  t.swap_after_s = 15;
+  t.app_vip_s = 120;
+  t.served_vip_s = 20;
+  t.cooldown_base_ms = 4000;
+  t.swap_core = 1;
+  snprintf(t.keep, sizeof t.keep, "%s", kDefaultKeep);
+  snprintf(t.spare, sizeof t.spare, "%s", kDefaultSpare);
+}
+
+const BudgetTune& tune() { return g->tune; }
+
+// Whether `name` is one of the comma-separated names in `list`.
+bool in_name_list(const char* list, std::string_view name) {
+  for (const char* at = list; *at;) {
+    const char* end = strchr(at, ',');
+    const size_t len = end ? static_cast<size_t>(end - at) : strlen(at);
+    if (std::string_view(at, len) == name) return true;
+    if (!end) break;
+    at = end + 1;
+  }
+  return false;
+}
+
+void log_budget_tune(const char* why) {
+  const BudgetTune& t = g->tune;
+  logf("ikernel: proc-budget: tuning %s (gen %u): wait_app_ms=%d wait_vip_ms=%d wait_demand_ms=%d swap_answer_ms=%d "
+       "swap_after_s=%d app_vip_s=%d served_vip_s=%d cooldown_base_ms=%d swap_core=%d keep=%s spare=%s",
+       why, t.gen, t.wait_app_ms, t.wait_vip_ms, t.wait_demand_ms, t.swap_answer_ms, t.swap_after_s, t.app_vip_s,
+       t.served_vip_s, t.cooldown_base_ms, t.swap_core, t.keep[0] ? t.keep : "-", t.spare[0] ? t.spare : "-");
+}
+
+// launchd's process, once a second: budget.conf changed (or went away) -> the knobs follow.
+// Lines "key=value"; unknown keys are logged and ignored; a missing file means the defaults.
+void reload_budget_tune() {
+  if (!g_tune_path[0]) return;
+  static int64_t last_look = 0;
+  static struct timespec last_mtime = {};
+  static off_t last_size = -1;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  if (now - last_look < 1000000000LL) return;
+  last_look = now;
+  struct stat st;
+  const bool have = stat(g_tune_path, &st) == 0;
+  if (!have) {
+    if (last_size < 0) return;
+    last_size = -1;
+    {
+      shm::Hold h(g->lock);
+      budget_tune_defaults(g->tune);
+    }
+    log_budget_tune("back to the defaults");
+    return;
+  }
+  if (st.st_size == last_size && st.st_mtim.tv_sec == last_mtime.tv_sec && st.st_mtim.tv_nsec == last_mtime.tv_nsec)
+    return;
+  last_size = st.st_size;
+  last_mtime = st.st_mtim;
+  char buf[4096];
+  int fd = open(g_tune_path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  const ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n < 0) return;
+  buf[n] = 0;
+  BudgetTune t;
+  budget_tune_defaults(t);  // what the file does not name is the default
+  for (char* line = strtok(buf, "\n"); line; line = strtok(nullptr, "\n")) {
+    while (*line == ' ' || *line == '\t') ++line;
+    char* eq = strchr(line, '=');
+    if (!*line || *line == '#' || !eq) continue;
+    *eq = 0;
+    const char* key = line;
+    char* val = eq + 1;
+    for (char* e = val + strlen(val); e > val && (e[-1] == ' ' || e[-1] == '\r'); --e) e[-1] = 0;
+    struct { const char* name; int32_t* field; } ints[] = {
+        {"wait_app_ms", &t.wait_app_ms},       {"wait_vip_ms", &t.wait_vip_ms},
+        {"wait_demand_ms", &t.wait_demand_ms}, {"swap_answer_ms", &t.swap_answer_ms},
+        {"swap_after_s", &t.swap_after_s},     {"app_vip_s", &t.app_vip_s},
+        {"served_vip_s", &t.served_vip_s},     {"cooldown_base_ms", &t.cooldown_base_ms},
+        {"swap_core", &t.swap_core}};
+    bool known = false;
+    for (auto& f : ints)
+      if (!strcmp(key, f.name)) {
+        *f.field = std::max(0, atoi(val));
+        known = true;
+      }
+    if (!strcmp(key, "keep")) {
+      snprintf(t.keep, sizeof t.keep, "%s", strcmp(val, "-") ? val : "");
+      known = true;
+    }
+    if (!strcmp(key, "spare")) {
+      snprintf(t.spare, sizeof t.spare, "%s", strcmp(val, "-") ? val : "");
+      known = true;
+    }
+    if (!known) logf("ikernel: proc-budget: budget.conf: unknown key %s", key);
+  }
+  {
+    shm::Hold h(g->lock);
+    t.gen = g->tune.gen + 1;
+    g->tune = t;
+  }
+  log_budget_tune("now");
+}
+
 void set_max_procs(int n) {
   if (!g) return;
+  {
+    shm::Hold h(g->lock);
+    budget_tune_defaults(g->tune);
+  }
+  {
+    char link[512];
+    const ssize_t len = readlink("/proc/self/fd/2", link, sizeof link - 1);
+    if (len > 0) {
+      link[len] = 0;
+      if (char* slash = strrchr(link, '/')) {
+        *slash = 0;
+        snprintf(g_tune_path, sizeof g_tune_path, "%s/budget.conf", link);
+      }
+    }
+  }
   g->max_procs = n > 0 ? n : 0;
   if (g->max_procs > 0) logf("ikernel: constrained process budget active (max_procs=%d)", g->max_procs);
+  if (g->max_procs > 0) log_budget_tune(g_tune_path[0] ? "defaults, until budget.conf says otherwise" : "defaults");
 }
 
 int32_t self_pid() { return self().pid; }
@@ -798,6 +957,15 @@ bool is_budget_deferrable_daemon(const char* path) {
 // wallpaper, icons, status bar) wait for. For xpcproxy the job's label names the program
 // (com.apple.mDNSResponder.reloaded, com.apple.audio.AudioConverterService): any of its
 // dot-separated parts may be the program's name.
+// An app the user opens (its own executable, not an extension): what the person waits for, as
+// the Apple logo waits for the boot path.
+bool is_user_app(const char* what) {
+  if (!what) return false;
+  const std::string_view w(what);
+  if (w.find(".appex/") != std::string_view::npos || w.find(".app/") == std::string_view::npos) return false;
+  return w.starts_with("/Applications/") || w.find("/Bundle/Application/") != std::string_view::npos;
+}
+
 bool is_deferrable_spawn(const char* what, char* const* argv) {
   if (!what || !*what) return false;
   const std::string_view w(what);
@@ -843,26 +1011,47 @@ bool host_cpu_ticks(pid_t host, uint64_t* out) {
   return true;
 }
 
-// The processes the Apple logo waits on: SpringBoard and backboardd. What they ask for comes
-// first in the process budget (see ensure_proc_budget_before_spawn).
+// The processes the person waits on: SpringBoard and backboardd (the Apple logo, the Home
+// Screen), and an app opened in the last 2 minutes (its scene must be up within RunningBoard's
+// 20 s, and its first screen needs its services). What they ask for comes first in the process
+// budget (see ensure_proc_budget_before_spawn), and a daemon answering them is not shed.
 int boot_path_pids(int32_t* out, int cap) {
+  const int64_t kAppOpeningNs = tune().app_vip_s * 1000000000LL;
+  const int64_t now = steady_now_ns();
   int n = 0;
   shm::Hold h(g->lock);
   for (const auto& p : g->procs) {
     if (!p.used || p.exited || n >= cap) continue;
     const char* b = strrchr(p.path, '/');
     b = b ? b + 1 : p.path;
-    if (!strcmp(b, "SpringBoard") || !strcmp(b, "backboardd")) out[n++] = p.pid;
+    if (!strcmp(b, "SpringBoard") || !strcmp(b, "backboardd") ||
+        (is_user_app(p.path) && p.start_steady_ns > 0 && now - p.start_steady_ns < kAppOpeningNs))
+      out[n++] = p.pid;
   }
+  ipc::set_vip_pids(out, n);
   return n;
 }
 
 std::atomic<bool> g_in_budget_shed{false};
 std::atomic<bool> g_spawn_gate{false};
 
+// A swap-out the budget asked for and never heard back about (2 s): the process stays, and is
+// treated as one that refused (killed rather than asked again for a while). Under g->lock.
+void expire_swap_asks_locked(int64_t now) {
+  const int64_t kSwapAnswerNs = tune().swap_answer_ms * 1000000LL;
+  for (auto& p : g->procs) {
+    if (!p.used || !p.swap_asked_ns || now - p.swap_asked_ns < kSwapAnswerNs) continue;
+    p.swap_asked_ns = 0;
+    if (p.swapped || p.exited) continue;
+    p.swap_refused_ns = now;
+    p.budget_shed_ns = 0;
+  }
+}
+
 int count_live_procs(int* shedding = nullptr) {
   int live = 0, dying = 0;
   shm::Hold h(g->lock);
+  expire_swap_asks_locked(steady_now_ns());
   live += g->restoring;  // host processes with no slot of their own, counted by the host's cap
   for (const auto& p : g->procs)
     if (p.used && !p.exited && !p.swapped) {
@@ -901,7 +1090,10 @@ thread_local bool t_no_swap_shed = false;
 constexpr int64_t kSwapRefusedNs = 300000000000LL;  // a process that stayed is killed for 5 min
 
 // The budget's first choice: a child of launchd swaps out instead of dying (swap_in.cpp). The
-// process decides whether it can; waits up to 1.5 s for it to be out.
+// process decides whether it can. Nothing waits for it here: whoever shed it waits for the slot
+// (count_live_procs) if it needs one, and launchd's spawns never wait long (see
+// ensure_proc_budget_before_spawn). Until it is out (swap_mark_out) or stays
+// (swap_note_refused, or no answer in kSwapAnswerNs) it counts as being shed.
 bool try_swap_out(int slot, int32_t pid, int32_t host) {
   if (t_no_swap_shed || !swapin::available()) return false;
   const int64_t now = steady_now_ns();
@@ -911,26 +1103,29 @@ bool try_swap_out(int slot, int32_t pid, int32_t host) {
     if (!p.used || p.pid != pid || p.host_pid != host || p.ppid != 1) return false;
     if (p.swap_refused_ns && now - p.swap_refused_ns < kSwapRefusedNs) return false;
     // Still starting up: it would be wanted back at once (killed, launchd starts it on demand).
-    if (p.start_steady_ns > 0 && now - p.start_steady_ns < 15000000000LL) return false;
+    if (p.start_steady_ns > 0 && now - p.start_steady_ns < tune().swap_after_s * 1000000000LL) return false;
     p.swap_refused_ns = 0;
   }
-  if (::kill(host, kSwapOutSignal) != 0) return false;
-  for (int waited = 0; waited < 1500; waited += 20) {
-    usleep(20000);
+  {
     shm::Hold h(g->lock);
     Proc& p = g->procs[slot];
     if (!p.used || p.pid != pid) return false;
-    if (p.swapped) return true;
-    if (p.swap_refused_ns) return false;  // it stays: killed now
+    p.swap_asked_ns = now;
   }
-  shm::Hold h(g->lock);
-  Proc& p = g->procs[slot];
-  if (p.used && p.pid == pid && p.swapped) return true;
-  if (p.used && p.pid == pid) p.swap_refused_ns = steady_now_ns();
-  return false;
+  if (::kill(host, kSwapOutSignal) != 0) {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[slot];
+    if (p.used && p.pid == pid) p.swap_asked_ns = 0;
+    return false;
+  }
+  return true;
 }
 
-int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool for_boot_path = false) {
+// for_app: the person waits (an app opening, or a service SpringBoard, backboardd or that app
+// waits on): only what they wait on, what is still starting and the core daemons are spared,
+// and a daemon in its cooldown may still be swapped out (no restart to pay for), not killed.
+int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool for_boot_path = false,
+                         bool for_app = false) {
   if (!g || g->max_procs <= 0) return 0;
   const int64_t now = steady_now_ns();
   if (!urgent) {
@@ -971,6 +1166,24 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
   int live = 0;
   int shedding = 0;
   int n = 0;
+  // Opening an app: idle core daemons and background apps may be swapped out too (tier 4: never
+  // killed), all but those the person waits on and those everything waits on.
+  int32_t spared[8];
+  const int nspared = for_app ? boot_path_pids(spared, 8) : 0;
+  // What every app calls while it opens (preferences, notifications, Launch Services, its data
+  // container, configuration, icons, privacy checks, managed configuration): swapped out for an
+  // app, each was wanted back by that very app seconds later and its launch waited for the
+  // restore (on the phone: lsd 10 times, cfprefsd, distnoted, containermanagerd 8 in one run).
+  // The list is the tuning's `keep` (kDefaultKeep); swap_core=0 turns tier 4 off.
+  auto swappable = [&](const Proc& p, std::string_view base) {
+    if (!for_app || !tune().swap_core || base == "launchd" || base == "runningboardd" || base == "logd" ||
+        base == "xpcproxy")
+      return false;
+    if (in_name_list(tune().keep, base)) return false;
+    for (int i = 0; i < nspared; ++i)
+      if (spared[i] == p.pid) return false;
+    return true;
+  };
   {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k) {
@@ -987,6 +1200,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       int tier = -1;
       const size_t slash = gp.rfind('/');
       const std::string_view base = slash == std::string_view::npos ? gp : gp.substr(slash + 1);
+      if (in_name_list(tune().spare, base)) continue;  // never shed (the tuning's `spare`)
       // XNU's idle deferral: a daemon just started, or just clean again, is not idle yet (it is
       // clean until its first request makes it dirty), so jetsam leaves it 10 s.
       constexpr int64_t kIdleDeferralNs = 10000000000LL;
@@ -1015,6 +1229,8 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
         tier = 3;
       } else if (!is_budget_core_daemon(p.path) && gp.find(".app/") == std::string_view::npos) {
         tier = 2;
+      } else if (swappable(p, base)) {
+        tier = 4;
       } else {
         continue;
       }
@@ -1043,8 +1259,8 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
   {
     constexpr int64_t kWaitingNs = 30000000000LL;
     constexpr int64_t kStuckNs = 15000000000LL;
-    int32_t vip[4];
-    const int nvip = boot_path_pids(vip, 4);
+    int32_t vip[8];
+    const int nvip = boot_path_pids(vip, 8);
     int kept = 0;
     for (int i = 0; i < n; ++i) {
       const std::string_view vp(victims[i].path);
@@ -1057,7 +1273,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       // messages is kept too, except from a spawn the boot path waits for, and an extension
       // never is (widgets are not what the Apple logo waits on).
       const bool draining = recent > 0 && !(oldest > 0 && now - oldest >= kStuckNs);
-      if (from_vip > 0 || (draining && !for_boot_path && !appex)) {
+      if (from_vip > 0 || (draining && !for_boot_path && !appex && !for_app)) {
         note(why_waited, victims[i].path);
         continue;
       }
@@ -1111,7 +1327,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
     if (!force || killed > 0) return;
     static std::atomic<int64_t> last_ns{0};
     int64_t prev = last_ns.load();
-    if (now - prev < 10000000000LL || !last_ns.compare_exchange_strong(prev, now)) return;
+    if (!for_app && (now - prev < 10000000000LL || !last_ns.compare_exchange_strong(prev, now))) return;
     logf("ikernel: proc-budget: nothing to shed [live %d, shedding %d]: messages waiting [%s], starting [%s], "
          "cooling down [%s], first-boot work [%s]",
          live, shedding, why_waited, why_grace, why_cool, why_boot);
@@ -1134,7 +1350,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
   }
 
   const bool critical = force || (urgent && live >= g->max_procs + 2);
-  constexpr int64_t kCooldownBaseNs = 4000000000LL;   // left alone 4 s after a first shed
+  const int64_t kCooldownBaseNs = tune().cooldown_base_ms * 1000000LL;  // left alone 4 s after a first shed
   constexpr int kMaxStrikes = 5;                       // ... doubling up to 4 s << 5 = 128 s
   constexpr int64_t kReturnWindowNs = 60000000000LL;   // back within this of its cooldown: in demand
   constexpr int64_t kCriticalGraceNs = 2000000000LL;
@@ -1158,6 +1374,17 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
     }
     if (vh == 0) vh = 1;
     int strikes = 0;
+    // Left alone: one that SpringBoard, backboardd or the app being opened sent a message in the
+    // last 20 s (it is answering them, or will be asked again: swapped out, it would only have
+    // to come back). Swapped out or left alone, never killed: a core daemon or background app
+    // (tier 4), and one in its cooldown while the person waits (below).
+    const int64_t kServedVipNs = tune().served_vip_s * 1000000000LL;
+    const int64_t vip_in = ipc::vip_in_ns(v.pid);
+    if (vip_in > 0 && now - vip_in < kServedVipNs) {
+      note(why_waited, v.path);
+      continue;
+    }
+    bool swap_only = v.tier == 4;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[v.slot];
@@ -1180,30 +1407,32 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
         // daemon (tier 1) after the base cooldown.
         const int64_t floor_ns = !critical ? cooldown_ns : v.tier == 0 ? 0 : v.tier == 1 ? kCooldownBaseNs : cooldown_ns;
         if (since_ns < floor_ns) {
-          note(why_cool, v.path);
-          continue;
+          if (!for_app) {
+            note(why_cool, v.path);
+            continue;
+          }
+          // The person waits: no restart cost is spared for it. Where a swap-out is possible
+          // it is swapped out; where none is (the swapper making room), killed.
+          if (!t_no_swap_shed) swap_only = true;
         }
         strikes = since_ns < cooldown_ns + kReturnWindowNs ? std::min(rec->strikes + 1, kMaxStrikes) : 0;
       } else {
         rec = oldest;
         rec->hash = vh;
       }
-      rec->at_ns = now;
-      rec->strikes = strikes;
+      if (!swap_only) {  // a swap-out alone is no strike: nothing is started again for it
+        rec->at_ns = now;
+        rec->strikes = strikes;
+      }
       p.budget_shed_ns = now;
     }
-    if (try_swap_out(v.slot, v.pid, v.host)) {
-      {
-        shm::Hold h(g->lock);
-        Proc& p = g->procs[v.slot];
-        if (p.used && p.pid == v.pid) p.budget_shed_ns = 0;  // out, not dying
-      }
+    if (try_swap_out(v.slot, v.pid, v.host)) {  // its budget_shed_ns stays set until it is out
       ++killed;
-      logf("ikernel: proc-budget: swapped out pid %d (%s, tier %d, age %lld s) [live %d, target %d, cap %d]", v.pid,
+      logf("ikernel: proc-budget: swapping out pid %d (%s, tier %d, age %lld s) [live %d, target %d, cap %d]", v.pid,
            v.path, v.tier, static_cast<long long>(age_ns / 1000000000LL), live, target_live, g->max_procs);
       continue;
     }
-    if (::kill(v.host, SIGKILL) != 0) {
+    if (swap_only || ::kill(v.host, SIGKILL) != 0) {
       shm::Hold h(g->lock);
       Proc& p = g->procs[v.slot];
       if (p.used && p.pid == v.pid && p.host_pid == v.host) p.budget_shed_ns = 0;
@@ -1401,6 +1630,7 @@ void check_stalled_xpcproxy() {
 bool poll_children() {
   bool running = poll_children_status();
   if (self().pid == 1) {
+    reload_budget_tune();
     shed_under_pressure();
     check_stalled_xpcproxy();
     if (g->max_procs > 0 && shed_for_proc_budget(g->max_procs, false) > 0) {
@@ -1450,6 +1680,17 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   if (live < hard_cap) return true;
 
   const char* label = argv && argv[0] && argv[1] ? argv[1] : (what ? what : "fork");
+  {
+    // One of the tuning's `spare` programs (by its path's last component, or for xpcproxy by its
+    // job label's last component): it makes room as a service the app waits on does.
+    const char* slash = what ? strrchr(what, '/') : nullptr;
+    const char* dot = strrchr(label, '.');
+    if ((slash && in_name_list(tune().spare, slash + 1)) || in_name_list(tune().spare, label) ||
+        (dot && in_name_list(tune().spare, dot + 1))) {
+      demand = std::max(demand, 1);
+      boot_demand = std::max(boot_demand, 1);
+    }
+  }
   if (demand > 0) {
     const int64_t waited = demand_since_ns > 0 ? steady_now_ns() - demand_since_ns : 0;
     logf("ikernel: proc-budget: %s is waited for (%d message%s, %d from SpringBoard or backboardd, oldest %lld s): "
@@ -1502,17 +1743,54 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   // At the hard cap: make room for this one, then give what was shed a moment to end (a
   // SIGKILLed process stays live until its parent reaps it, which can take a while for a
   // process with a large address space).
-  for (int attempt = 0; attempt < 3 && live >= hard_cap; ++attempt) {
-    const int shed = shed_for_proc_budget(hard_cap - 1, true, attempt > 0 || demand > 0, boot_demand > 0);
-    int shedding = 0;
-    live = count_live_procs(&shedding);
-    if (shed == 0 && shedding == 0) break;  // nothing will end: defer this spawn
-    for (int w = 0; w < 10 && live >= hard_cap; ++w) {
-      usleep(10000);
+  // An app being opened makes room at once, even from daemons that are reading messages (they
+  // are not what the person waits for), as a spawn the boot path waits for does.
+  const bool app = is_user_app(what);
+  if (app) logf("ikernel: proc-budget: opening %s: making room", what);
+  // launchd makes these spawns, and while it waits here it answers no lookup and starts no
+  // other service, so everything opening behind this spawn waits too (apps' main threads stuck
+  // in launchd lookups until RunningBoard's watchdog). So room is made without waiting for it:
+  // swap-outs are asked for and kills sent, and the spawn waits only briefly for a slot to
+  // come free, longest for an app (a deferred app is a failed launch: RunningBoard does not
+  // retry it), then is deferred; launchd tries it again, and the room is there by then.
+  // What is already on its way out counts: nothing more is shed for it.
+  const int64_t wait_ns = (app ? tune().wait_app_ms : boot_demand > 0 ? tune().wait_vip_ms
+                                                   : demand > 0 ? tune().wait_demand_ms : 0) * 1000000LL;
+  const int64_t began = steady_now_ns();
+  int shedding = 0;
+  live = count_live_procs(&shedding);
+  for (int round = 0; live >= hard_cap; ++round) {
+    if (live - shedding >= hard_cap) {
+      const int shed = shed_for_proc_budget(hard_cap - 1, true, round > 0 || demand > 0 || app,
+                                            boot_demand > 0 || app, app || boot_demand > 0);
+      live = count_live_procs(&shedding);
+      (void)shed;
+    }
+    // Waiting pays only while something is on its way out (a swap-out asked for, a kill not
+    // yet reaped): with nothing ending, the spawn is deferred at once (on the phone, 627 of 716
+    // waits that did not check this ended deferred anyway, 262 s of launchd answering nothing).
+    // An app still tries again for its whole wait: its launch fails for good when deferred.
+    if (live >= hard_cap && shedding == 0 && !app) break;
+    if (steady_now_ns() - began >= wait_ns) break;
+    if (live >= hard_cap && shedding == 0) {  // an app, and nothing to shed yet: look again shortly
+      usleep(200000);
       if (self().pid == 1) poll_children_status();
-      live = count_live_procs();
+      live = count_live_procs(&shedding);
+      continue;
+    }
+    // A slot comes free when a swap-out is done or a killed process is reaped: look every 20 ms,
+    // and shed again every 300 ms if nothing is on its way out by then.
+    for (int w = 0; w < 15 && live >= hard_cap && steady_now_ns() - began < wait_ns; ++w) {
+      usleep(20000);
+      if (self().pid == 1) poll_children_status();
+      live = count_live_procs(&shedding);
+      if (shedding == 0) break;  // what was ending has ended (or stayed): look again now
     }
   }
+  const int64_t waited_ms = (steady_now_ns() - began) / 1000000LL;
+  if (waited_ms >= 200)
+    logf("ikernel: proc-budget: spawn of %s waited %lld ms for a slot (%s)", label, static_cast<long long>(waited_ms),
+         live < hard_cap ? "got one" : "deferred");
   if (live >= hard_cap) {
     // Which program waits: for xpcproxy, its arguments name the job launchd is starting.
     char args[256] = {};
@@ -1752,8 +2030,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&type, act, 4);
           if (type == 3) memcpy(&watch[nwatch++], act + 8, 4);
         }
-        int32_t vip[4];
-        const int nvip = nwatch ? boot_path_pids(vip, 4) : 0;
+        int32_t vip[8];
+        const int nvip = nwatch ? boot_path_pids(vip, 8) : 0;
         if (nwatch) demand = ipc::queued_at(watch, nwatch, &demand_since, vip, nvip, &boot_demand);
       }
       spawn_gate.lock();
@@ -2551,6 +2829,15 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     if (task >= 0) ipc::task_set_wanted(task);
     return trap::Sys::ok();
   }
+  if (sig == SIGKILL && gpid != self().pid) {
+    char who[256] = "?";
+    {
+      shm::Hold h(g->lock);
+      for (const auto& p : g->procs)
+        if (p.used && p.pid == gpid) snprintf(who, sizeof who, "%s", p.path);
+    }
+    logf("ikernel: kill: pid %d (%s) sends SIGKILL to pid %d (%s)", self().pid, g_exe_path, gpid, who);
+  }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) {
     // Its parent looks for dead children when the process events change: tell it once
@@ -2675,8 +2962,12 @@ bool take_restore_place(int32_t keep_pid) {
   };
   mark(true);
   bool took = false;
+  // Wanted by SpringBoard, backboardd or an app opening: room is made as for them.
+  const int64_t vip_in = ipc::vip_in_ns(keep_pid);
+  const bool for_vip = vip_in > 0 && steady_now_ns() - vip_in < 30000000000LL;
+  if (for_vip) logf("ikernel: proc-budget: pid %d is wanted back by a process the person waits on", keep_pid);
   t_no_swap_shed = true;
-  const int shed = shed_for_proc_budget(g->max_procs, true, true);
+  const int shed = shed_for_proc_budget(g->max_procs, true, true, for_vip, for_vip);
   t_no_swap_shed = false;
   if (shed > 0) {
     for (int waited = 0; waited < 2000 && !took; waited += 50) {
@@ -2709,6 +3000,8 @@ void swap_mark_out(const int32_t* mem, int nmem) {
   for (int k = 0; k < p.nswap_mem; ++k) p.swap_mem[k] = mem[k];
   p.swapped = true;
   p.swap_keep = false;
+  p.swap_asked_ns = 0;
+  p.budget_shed_ns = 0;
   if (p.image.host_pid == p.host_pid) p.image.host_pid = -1;
   p.host_pid = 0;
   p.swap_sigs = 0;
@@ -2720,6 +3013,8 @@ void swap_mark_out(const int32_t* mem, int nmem) {
 void swap_note_refused() {
   shm::Hold h(g->lock);
   self().swap_refused_ns = steady_now_ns();
+  self().swap_asked_ns = 0;
+  self().budget_shed_ns = 0;  // it stays: no longer room being made
 }
 
 // A restore child becomes process `pid`: its slot, its host pid; the place in the budget it

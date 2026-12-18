@@ -188,6 +188,9 @@ struct Task {
   // Its process is swapped out (swap_in.cpp): a message that arrives sets `wanted` and wakes
   // the swapper, which brings the process back.
   std::atomic<uint8_t> swapped, wanted;
+  // When a process the person waits on (SpringBoard, backboardd, an app opening: vip_pids) last
+  // sent it a message: the process budget swaps such a daemon out but does not kill it.
+  int64_t vip_in_ns;
 };
 
 // Registry entries that have one port each (an iPhone's registry has a few thousand).
@@ -203,6 +206,8 @@ struct Ipc {
   uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
   uint64_t io_object[kMaxIoObjects];  // the port of each registry entry, by its node: a port_key (0: none yet)
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
+  int32_t vip_pids[8];  // set by the process budget (proc.cpp: boot_path_pids)
+  int32_t nvip;
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
 };
@@ -765,6 +770,9 @@ void enqueue(uint32_t id, Msg* m) {
     }
     tk.last_in_ns = now;
     ++tk.msgs_in;
+    const int nv = __atomic_load_n(&g->nvip, __ATOMIC_RELAXED);
+    for (int i = 0; i < nv && i < 8 && m->sender_pid > 0; ++i)
+      if (g->vip_pids[i] == m->sender_pid) tk.vip_in_ns = now;
     if (tk.swapped.load(std::memory_order_acquire) && !tk.wanted.exchange(1, std::memory_order_acq_rel))
       swapin::wake_swapper();
   }
@@ -1771,6 +1779,20 @@ void task_set_swapped(int t, bool on) {
   if (t < 0 || t >= static_cast<int>(kMaxTasks)) return;
   g->tasks[t].wanted.store(0, std::memory_order_relaxed);
   g->tasks[t].swapped.store(on ? 1 : 0, std::memory_order_release);
+}
+
+void set_vip_pids(const int32_t* pids, int n) {
+  if (!g) return;
+  n = std::min(n, 8);
+  for (int i = 0; i < n; ++i) g->vip_pids[i] = pids[i];
+  __atomic_store_n(&g->nvip, n, __ATOMIC_RELEASE);
+}
+
+int64_t vip_in_ns(int32_t pid) {
+  if (!g) return 0;
+  for (uint32_t k = 0; k < kMaxTasks; ++k)
+    if (g->tasks[k].used && g->tasks[k].pid == pid) return g->tasks[k].vip_in_ns;
+  return 0;
 }
 
 bool task_take_wanted(int t) {
@@ -2917,6 +2939,38 @@ int waiting_for(int32_t pid, int64_t since_ns, int64_t* oldest_ns, const int32_t
       if (m->sent_ns >= since_ns) ++n;
       if (from_senders && sent_by(m, senders, nsenders)) ++*from_senders;
     }
+  }
+  return n;
+}
+
+int describe_unread_from(int32_t pid, char* out, size_t cap) {
+  if (!cap) return 0;
+  out[0] = 0;
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  IpcHold h;
+  size_t pos = 0;
+  int n = 0;
+  for (uint32_t id = 1; id < g->port_hi && id < kMaxPorts; ++id) {
+    const Port& p = g->ports[id];
+    if (!p.used || !p.alive || !p.count) continue;
+    int mine = 0;
+    int64_t oldest = 0;
+    for (const Msg* m = p.head; m; m = m->next)
+      if (m->sender_pid == pid) {
+        ++mine;
+        if (!oldest || (m->sent_ns && m->sent_ns < oldest)) oldest = m->sent_ns;
+      }
+    if (!mine) continue;
+    ++n;
+    const int32_t rpid =
+        p.recv_task >= 0 && p.recv_task < static_cast<int32_t>(kMaxTasks) ? g->tasks[p.recv_task].pid : -1;
+    const int w = snprintf(out + pos, cap - pos, "%sport %u -> pid %d%s: %d msg, oldest %lld ms", pos ? "; " : "", id,
+                           rpid, p.recv_task >= 0 && g->tasks[p.recv_task].swapped.load() ? " (swapped)" : "", mine,
+                           oldest ? static_cast<long long>((now - oldest) / 1000000) : -1LL);
+    if (w <= 0 || pos + static_cast<size_t>(w) >= cap) break;
+    pos += static_cast<size_t>(w);
   }
   return n;
 }

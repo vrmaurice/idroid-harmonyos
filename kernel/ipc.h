@@ -39,6 +39,13 @@ void become_task(int task);
 // UINT64_MAX: none).
 void task_set_swapped(int t, bool on);
 bool task_take_wanted(int t);
+// The processes the person waits on (proc.cpp's boot_path_pids), and when one of them last sent
+// a message to `pid`'s task (CLOCK_MONOTONIC ns; 0: never).
+void set_vip_pids(const int32_t* pids, int n);
+// Ports holding messages that `pid` sent and nobody has received yet, with who should: what a
+// process that is not getting on waits for. Returns how many ports.
+int describe_unread_from(int32_t pid, char* out, size_t cap);
+int64_t vip_in_ns(int32_t pid);
 void task_set_wanted(int t);
 uint64_t task_next_timer(int t);
 // A late reaper must not destroy another process that reused the slot.

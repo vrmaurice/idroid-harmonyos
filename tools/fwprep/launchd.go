@@ -459,9 +459,18 @@ var launchdConstrainedDisabledLabels = []string{
 	"com.apple.audio.AudioConverterService",
 	"com.apple.PerfPowerTelemetryClientRegistrationService",
 	"com.apple.duetexpertd",
+	// Asked for again and again while an app opens, each wanting a slot the app's own services
+	// need (a phone, 15 minutes: 26, 25, 17 refused spawns and kills each), with nothing to do
+	// here: Find My's Bluetooth beaconing (no Bluetooth radio), captive Wi-Fi portal checks and
+	// Wi-Fi cloud assets (no Wi-Fi radio: idroid's network is the host's), enterprise single
+	// sign-on extensions (none installed). With these gone a lookup fails at once.
+	"com.apple.findmy.findmybeaconingd",
+	"com.apple.captiveagent",
+	"com.apple.wifi.WiFiCloudAssetsXPCService",
+	"com.apple.AppSSODaemon",
 }
 
-const launchdConstrainedStampSuffix = "constrained-v5\n"
+const launchdConstrainedStampSuffix = "constrained-v6\n"
 
 func launchdPruneStamp(constrainedProcs bool) string {
 	if constrainedProcs {

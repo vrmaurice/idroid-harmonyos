@@ -2230,8 +2230,27 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (n == B_terminate_with_payload && static_cast<int32_t>(a[0]) != proc::self_pid()) {
         // terminate_with_payload(pid, namespace, code, payload, size, reason_string, flags):
         // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
-        ILOG(kMissing, "terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
-             static_cast<int32_t>(a[0]), str ? gstr(str) : "");
+        logf("ikernel: terminate_with_payload: pid %d (%s) ends pid %d: namespace %llu code %#llx: %s",
+             proc::self_pid(), g_exe_path, static_cast<int32_t>(a[0]), (unsigned long long)a[1],
+             (unsigned long long)a[2], str ? gstr(str) : "");
+        // RunningBoard's launch and scene-create watchdogs (0x8badf00d) allow an app about 20 s
+        // of wall clock to show its first scene. Under the host's process cap the services an
+        // app needs at launch often wait for a slot that long, so the app would never open.
+        // As under a debugger, the watchdog is not enforced; any other reason ends the process.
+        if (a[1] == 10 && a[2] == 0x8badf00dULL) {
+          logf("ikernel: terminate_with_payload: watchdog not enforced: pid %d keeps running",
+               static_cast<int32_t>(a[0]));
+          char unread[1024];
+          if (ipc::describe_unread_from(static_cast<int32_t>(a[0]), unread, sizeof unread))
+            logf("ikernel: watchdog: pid %d's messages not yet received: %s", static_cast<int32_t>(a[0]), unread);
+          else
+            logf("ikernel: watchdog: pid %d has no message waiting to be received", static_cast<int32_t>(a[0]));
+          // Where each of its threads is (kDumpSignal): what the app's main thread waits on.
+          const int32_t host = proc::host_pid_of(static_cast<int32_t>(a[0]));
+          if (host > 0 && ::kill(host, kDumpSignal) == 0)
+            logf("ikernel: watchdog: pid %d's threads follow", static_cast<int32_t>(a[0]));
+          return Sys::ok();
+        }
         const uint64_t k[3] = {a[0], 9, 0};
         return proc::kill(c, k);
       }

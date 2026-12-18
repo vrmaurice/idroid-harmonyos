@@ -1472,6 +1472,163 @@ bool read_guest(uint64_t addr, void* out, size_t n) {
          static_cast<ssize_t>(n);
 }
 
+// Names for guest code addresses in the logs: the shared-cache image an address falls in
+// (its __TEXT segment) and the nearest symbol of that image's symbol table at or below it
+// (the cache keeps the exported ones), as "UIKitCore`symbol+0x24". Addresses outside the
+// cache (the program's own code) stay bare.
+struct CacheImage {
+  uint64_t start, end;
+  uint32_t index;
+};
+CacheImage g_cache_images[8192];
+std::atomic<int> g_ncache_images{-1};
+std::atomic_flag g_sym_busy = ATOMIC_FLAG_INIT;
+uint8_t g_sym_cmds[1u << 16];  // under g_sym_busy
+
+// The image list's entry `i`: its mach header's address and its path's offset in the cache.
+bool cache_image_info(uint64_t base, uint32_t images_off, uint32_t i, uint64_t* mh_addr, uint32_t* path_off) {
+  struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+  if (!read_guest(base + images_off + i * sizeof info, &info, sizeof info)) return false;
+  *mh_addr = info.address;
+  *path_off = info.path_offset;
+  return true;
+}
+
+// The load commands of the image at mh_addr into g_sym_cmds: their count, or -1.
+int read_load_commands(uint64_t mh_addr, uint32_t* size) {
+  uint32_t mh[8];
+  if (!read_guest(mh_addr, mh, sizeof mh) || mh[0] != 0xfeedfacf || mh[5] > (1u << 20)) return -1;
+  *size = std::min<uint32_t>(mh[5], sizeof g_sym_cmds);
+  if (!read_guest(mh_addr + sizeof mh, g_sym_cmds, *size)) return -1;
+  return static_cast<int>(mh[4]);
+}
+
+// Calls f(cmd, at, len) for each load command in g_sym_cmds.
+template <typename F>
+void each_load_command(int ncmds, uint32_t size, F f) {
+  for (uint32_t at = 0, k = 0; k < static_cast<uint32_t>(ncmds) && at + 8 <= size; ++k) {
+    uint32_t cmd, len;
+    memcpy(&cmd, g_sym_cmds + at, 4);
+    memcpy(&len, g_sym_cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    f(cmd, at, len);
+    at += len;
+  }
+}
+
+bool lock_symbols() {
+  for (int i = 0; i < 2000; ++i) {
+    if (!g_sym_busy.test_and_set(std::memory_order_acquire)) return true;
+    struct timespec ts = {0, 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  return false;
+}
+
+// The cache's images and the range of their __TEXT, once per process (the cache is the same
+// in all of them). Made before a dump signals the other threads, so that they only read it.
+void index_cache_images() {
+  if (g_ncache_images.load(std::memory_order_acquire) >= 0) return;
+  const uint64_t base = loader::g_cache.base;
+  uint32_t images[2];
+  int n = 0;
+  if (base && read_guest(base + 0x1c0, images, sizeof images) && images[1] <= 20000 && lock_symbols()) {
+    for (uint32_t i = 0; i < images[1] && n < static_cast<int>(sizeof g_cache_images / sizeof g_cache_images[0]); ++i) {
+      uint64_t mh_addr;
+      uint32_t path_off, size;
+      if (!cache_image_info(base, images[0], i, &mh_addr, &path_off)) break;
+      const int ncmds = read_load_commands(mh_addr, &size);
+      if (ncmds < 0) continue;
+      each_load_command(ncmds, size, [&](uint32_t cmd, uint32_t at, uint32_t len) {
+        if (cmd != 0x19 || len < 72 || strncmp(reinterpret_cast<const char*>(g_sym_cmds + at + 8), "__TEXT", 16) != 0)
+          return;
+        uint64_t vmaddr, vmsize;
+        memcpy(&vmaddr, g_sym_cmds + at + 24, 8);
+        memcpy(&vmsize, g_sym_cmds + at + 32, 8);
+        g_cache_images[n++] = {vmaddr, vmaddr + vmsize, i};
+      });
+    }
+    g_sym_busy.clear(std::memory_order_release);
+  }
+  g_ncache_images.store(n, std::memory_order_release);
+}
+
+// "Image`symbol+0x..", "Image+0x.." or "" for an address outside the cache.
+void describe_guest_pc(uint64_t pc, char* out, size_t cap) {
+  out[0] = 0;
+  index_cache_images();
+  const int n = g_ncache_images.load(std::memory_order_acquire);
+  const CacheImage* img = nullptr;
+  for (int k = 0; k < n; ++k)
+    if (pc >= g_cache_images[k].start && pc < g_cache_images[k].end) {
+      img = &g_cache_images[k];
+      break;
+    }
+  if (!img) return;
+  const uint64_t base = loader::g_cache.base;
+  uint32_t images[2];
+  uint64_t mh_addr;
+  uint32_t path_off, size;
+  if (!read_guest(base + 0x1c0, images, sizeof images) ||
+      !cache_image_info(base, images[0], img->index, &mh_addr, &path_off))
+    return;
+  char path[256] = "";
+  if (read_guest(base + path_off, path, sizeof path - 1)) path[sizeof path - 1] = 0;
+  const char* name = strrchr(path, '/');
+  name = name ? name + 1 : path;
+  if (!lock_symbols()) {
+    snprintf(out, cap, "%s+%#llx", name, (unsigned long long)(pc - img->start));
+    return;
+  }
+  uint64_t le_vmaddr = 0, le_fileoff = 0;
+  uint32_t symoff = 0, nsyms = 0, stroff = 0;
+  const int ncmds = read_load_commands(mh_addr, &size);
+  if (ncmds >= 0)
+    each_load_command(ncmds, size, [&](uint32_t cmd, uint32_t at, uint32_t len) {
+      if (cmd == 0x19 && len >= 72 && strncmp(reinterpret_cast<const char*>(g_sym_cmds + at + 8), "__LINKEDIT", 16) == 0) {
+        memcpy(&le_vmaddr, g_sym_cmds + at + 24, 8);
+        memcpy(&le_fileoff, g_sym_cmds + at + 40, 8);
+      } else if (cmd == 0x2 && len >= 24) {  // LC_SYMTAB
+        memcpy(&symoff, g_sym_cmds + at + 8, 4);
+        memcpy(&nsyms, g_sym_cmds + at + 12, 4);
+        memcpy(&stroff, g_sym_cmds + at + 16, 4);
+      }
+    });
+  uint64_t best = 0;
+  uint32_t best_strx = 0;
+  if (le_vmaddr && nsyms && nsyms < (1u << 22)) {
+    const uint64_t symtab = le_vmaddr + symoff - le_fileoff;
+    struct Nlist { uint32_t strx; uint8_t type, sect; uint16_t desc; uint64_t value; };
+    static_assert(sizeof(Nlist) == 16);
+    auto* chunk = reinterpret_cast<Nlist*>(g_sym_cmds);  // the commands are no longer needed
+    constexpr uint32_t kChunk = sizeof g_sym_cmds / sizeof(Nlist);
+    for (uint32_t at = 0; at < nsyms; at += kChunk) {
+      const uint32_t cnt = std::min(kChunk, nsyms - at);
+      if (!read_guest(symtab + uint64_t{at} * sizeof(Nlist), chunk, cnt * sizeof(Nlist))) break;
+      for (uint32_t k = 0; k < cnt; ++k) {
+        const Nlist& s = chunk[k];
+        if ((s.type & 0xe0) || (s.type & 0x0e) != 0x0e) continue;  // a stab, or not defined in a section
+        if (s.value <= pc && s.value > best) {
+          best = s.value;
+          best_strx = s.strx;
+        }
+      }
+    }
+    if (best) {
+      char sym[160] = "";
+      const uint64_t at = le_vmaddr + stroff - le_fileoff + best_strx;
+      for (size_t k = 0; k + 1 < sizeof sym; k += 16) {
+        if (!read_guest(at + k, sym + k, std::min<size_t>(16, sizeof sym - 1 - k))) break;
+        if (memchr(sym + k, 0, std::min<size_t>(16, sizeof sym - 1 - k))) break;
+      }
+      sym[sizeof sym - 1] = 0;
+      snprintf(out, cap, "%s`%s+%#llx", name, sym, (unsigned long long)(pc - best));
+    }
+  }
+  g_sym_busy.clear(std::memory_order_release);
+  if (!best) snprintf(out, cap, "%s+%#llx", name, (unsigned long long)(pc - img->start));
+}
+
 }  // namespace
 
 void log_guest_frames(uint64_t fp) {
@@ -1481,7 +1638,9 @@ void log_guest_frames(uint64_t fp) {
     uint64_t frame[2];
     if (!read_guest(fp, frame, sizeof frame)) break;
     uint64_t next = frame[0], ret = frame[1];
-    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
+    char where[224];
+    describe_guest_pc(ret & 0x0000007FFFFFFFFFull, where, sizeof where);
+    logf("  frame %2d %#llx %s", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull), where);
     if (next <= fp) break;
     fp = next;
   }
@@ -1713,6 +1872,7 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
            (unsigned long long)uc->uc_mcontext.sp);
   }
   if (si->si_code == SI_USER) {
+    index_cache_images();  // before the other threads read it
     int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     char buf[4096];
     for (long n; fd >= 0 && (n = syscall(SYS_getdents64, fd, buf, sizeof buf)) > 0;) {
@@ -1746,6 +1906,10 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
          (unsigned long long)m.pc, (unsigned long long)m.regs[30], (long long)m.regs[16],
          (unsigned long long)m.regs[0], (unsigned long long)m.regs[1], (unsigned long long)m.regs[2],
          (unsigned long long)uc->uc_mcontext.pc, (unsigned long long)uc->uc_mcontext.regs[30]);
+    char pc_at[224], lr_at[224];
+    describe_guest_pc(m.pc, pc_at, sizeof pc_at);
+    describe_guest_pc(m.regs[30] & 0x0000007FFFFFFFFFull, lr_at, sizeof lr_at);
+    if (pc_at[0] || lr_at[0]) logf("  at %s, from %s", pc_at[0] ? pc_at : "?", lr_at[0] ? lr_at : "?");
     if (g != uc) log_host_frames(uc->uc_mcontext.regs[29]);
     // In mach_msg (traps -31 and -47): what it last sent, and to whom. A thread waiting on a
     // reply is waiting on that process (pid 1: launchd still holds the port, the service
