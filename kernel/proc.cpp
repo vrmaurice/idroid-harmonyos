@@ -178,10 +178,19 @@ struct BudgetTune {
   int32_t swap_core;           // 1: core daemons and background apps may swap out for an app
   char keep[640];              // never swapped out for an app (comma-separated program names)
   char spare[640];             // never shed at all, and their spawns make room as the app's do
+  int32_t left_apps;           // apps left (not in front for app_vip_s), when an app opens:
+                               // 0 kept, 1 ended (as jetsam does), 2 swapped out
+  int32_t app_first;           // 1: for an app's own spawn or a spare's, a daemon SpringBoard or
+                               // backboardd messaged is not kept for that (the app is waited on)
 };
 // What apps' main threads were found waiting on while these were killed or not let start:
-// PlugInKit's pkd (extension lookups), icons, data containers.
-const char kDefaultSpare[] = "pkd,iconservicesagent,containermanagerd,containermanagerd_system";
+// PlugInKit's pkd (extension lookups), icons, data containers, MobileGestalt (device facts,
+// asked by name from xpcproxy's job label, so both names), accounts (Notes asks at launch),
+// privacy (tccd: Photos asks before it shows). Each is a slot no app can have: with linkd and
+// calaccessd as well, 22 of the 29 were never shed and nothing opened past Settings.
+const char kDefaultSpare[] =
+    "pkd,iconservicesagent,containermanagerd,containermanagerd_system,MobileGestaltHelper,com.apple.mobilegestalt.xpc,"
+    "accountsd,tccd";
 const char kDefaultKeep[] =
     "notifyd,configd,cfprefsd,distnoted,lsd,containermanagerd,containermanagerd_system,usermanagerd,"
     "securityd,trustd,iconservicesagent,tccd,profiled,fontservicesd,pasteboardd,MobileGestaltHelper";
@@ -434,6 +443,8 @@ void budget_tune_defaults(BudgetTune& t) {
   t.served_vip_s = 20;
   t.cooldown_base_ms = 4000;
   t.swap_core = 1;
+  t.left_apps = 1;
+  t.app_first = 1;
   snprintf(t.keep, sizeof t.keep, "%s", kDefaultKeep);
   snprintf(t.spare, sizeof t.spare, "%s", kDefaultSpare);
 }
@@ -455,9 +466,9 @@ bool in_name_list(const char* list, std::string_view name) {
 void log_budget_tune(const char* why) {
   const BudgetTune& t = g->tune;
   logf("ikernel: proc-budget: tuning %s (gen %u): wait_app_ms=%d wait_vip_ms=%d wait_demand_ms=%d swap_answer_ms=%d "
-       "swap_after_s=%d app_vip_s=%d served_vip_s=%d cooldown_base_ms=%d swap_core=%d keep=%s spare=%s",
+       "swap_after_s=%d app_vip_s=%d served_vip_s=%d cooldown_base_ms=%d swap_core=%d left_apps=%d app_first=%d keep=%s spare=%s",
        why, t.gen, t.wait_app_ms, t.wait_vip_ms, t.wait_demand_ms, t.swap_answer_ms, t.swap_after_s, t.app_vip_s,
-       t.served_vip_s, t.cooldown_base_ms, t.swap_core, t.keep[0] ? t.keep : "-", t.spare[0] ? t.spare : "-");
+       t.served_vip_s, t.cooldown_base_ms, t.swap_core, t.left_apps, t.app_first, t.keep[0] ? t.keep : "-", t.spare[0] ? t.spare : "-");
 }
 
 // launchd's process, once a second: budget.conf changed (or went away) -> the knobs follow.
@@ -510,7 +521,8 @@ void reload_budget_tune() {
         {"wait_demand_ms", &t.wait_demand_ms}, {"swap_answer_ms", &t.swap_answer_ms},
         {"swap_after_s", &t.swap_after_s},     {"app_vip_s", &t.app_vip_s},
         {"served_vip_s", &t.served_vip_s},     {"cooldown_base_ms", &t.cooldown_base_ms},
-        {"swap_core", &t.swap_core}};
+        {"swap_core", &t.swap_core},           {"left_apps", &t.left_apps},
+        {"app_first", &t.app_first}};
     bool known = false;
     for (auto& f : ints)
       if (!strcmp(key, f.name)) {
@@ -1016,18 +1028,30 @@ bool host_cpu_ticks(pid_t host, uint64_t* out) {
 // 20 s, and its first screen needs its services). What they ask for comes first in the process
 // budget (see ensure_proc_budget_before_spawn), and a daemon answering them is not shed.
 int boot_path_pids(int32_t* out, int cap) {
+  // SpringBoard and backboardd first, then the apps opened most recently: iOS's own helper apps
+  // (InputUI, PosterBoard, WidgetRenderer, Spotlight) start again and again, and taken in slot
+  // order they filled the list and left out the app just opened (Calendar, ended as a left
+  // app 2 s after it started).
   const int64_t kAppOpeningNs = tune().app_vip_s * 1000000000LL;
   const int64_t now = steady_now_ns();
   int n = 0;
-  shm::Hold h(g->lock);
-  for (const auto& p : g->procs) {
-    if (!p.used || p.exited || n >= cap) continue;
-    const char* b = strrchr(p.path, '/');
-    b = b ? b + 1 : p.path;
-    if (!strcmp(b, "SpringBoard") || !strcmp(b, "backboardd") ||
-        (is_user_app(p.path) && p.start_steady_ns > 0 && now - p.start_steady_ns < kAppOpeningNs))
-      out[n++] = p.pid;
+  struct App { int32_t pid; int64_t start; } apps[kMaxProcs];
+  int napps = 0;
+  {
+    shm::Hold h(g->lock);
+    for (const auto& p : g->procs) {
+      if (!p.used || p.exited) continue;
+      const char* b = strrchr(p.path, '/');
+      b = b ? b + 1 : p.path;
+      if (!strcmp(b, "SpringBoard") || !strcmp(b, "backboardd")) {
+        if (n < cap) out[n++] = p.pid;
+      } else if (is_user_app(p.path) && p.start_steady_ns > 0 && now - p.start_steady_ns < kAppOpeningNs) {
+        apps[napps++] = {p.pid, p.start_steady_ns};
+      }
+    }
   }
+  std::sort(apps, apps + napps, [](const App& x, const App& y) { return x.start > y.start; });
+  for (int i = 0; i < napps && n < cap; ++i) out[n++] = apps[i].pid;
   ipc::set_vip_pids(out, n);
   return n;
 }
@@ -1087,6 +1111,7 @@ int count_live_procs(int* shedding = nullptr) {
 // The swapper thread makes room for a swap-in by killing only: a swap-out needs that very
 // thread to take the handover.
 thread_local bool t_no_swap_shed = false;
+thread_local bool t_app_spawn = false;  // shedding for an app's own spawn (app_first)
 constexpr int64_t kSwapRefusedNs = 300000000000LL;  // a process that stayed is killed for 5 min
 
 // The budget's first choice: a child of launchd swaps out instead of dying (swap_in.cpp). The
@@ -1168,8 +1193,8 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
   int n = 0;
   // Opening an app: idle core daemons and background apps may be swapped out too (tier 4: never
   // killed), all but those the person waits on and those everything waits on.
-  int32_t spared[8];
-  const int nspared = for_app ? boot_path_pids(spared, 8) : 0;
+  int32_t spared[12];
+  const int nspared = for_app ? boot_path_pids(spared, 12) : 0;
   // What every app calls while it opens (preferences, notifications, Launch Services, its data
   // container, configuration, icons, privacy checks, managed configuration): swapped out for an
   // app, each was wanted back by that very app seconds later and its launch waited for the
@@ -1259,8 +1284,8 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
   {
     constexpr int64_t kWaitingNs = 30000000000LL;
     constexpr int64_t kStuckNs = 15000000000LL;
-    int32_t vip[8];
-    const int nvip = boot_path_pids(vip, 8);
+    int32_t vip[12];
+    const int nvip = boot_path_pids(vip, 12);
     int kept = 0;
     for (int i = 0; i < n; ++i) {
       const std::string_view vp(victims[i].path);
@@ -1273,7 +1298,11 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       // messages is kept too, except from a spawn the boot path waits for, and an extension
       // never is (widgets are not what the Apple logo waits on).
       const bool draining = recent > 0 && !(oldest > 0 && now - oldest >= kStuckNs);
-      if (from_vip > 0 || (draining && !for_boot_path && !appex && !for_app)) {
+      // An app the person has left: SpringBoard messages it all the time, which would keep it
+      // forever. When another app opens it gives its slot up (the tuning's left_apps).
+      const bool left = for_app && tune().left_apps && victims[i].tier == 4 && is_user_app(victims[i].path);
+      const bool vip_keeps = from_vip > 0 && !(t_app_spawn && tune().app_first);
+      if (!left && (vip_keeps || (draining && !for_boot_path && !appex && !for_app))) {
         note(why_waited, victims[i].path);
         continue;
       }
@@ -1380,11 +1409,15 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
     // (tier 4), and one in its cooldown while the person waits (below).
     const int64_t kServedVipNs = tune().served_vip_s * 1000000000LL;
     const int64_t vip_in = ipc::vip_in_ns(v.pid);
-    if (vip_in > 0 && now - vip_in < kServedVipNs) {
+    // An app left behind (left_apps): 1 ends it, as jetsam ends background apps on a phone (a
+    // swapped-out one would come back at SpringBoard's next message); 2 swaps it out.
+    const bool left = for_app && tune().left_apps && v.tier == 4 && is_user_app(v.path);
+    const bool end_left = left && tune().left_apps == 1;
+    if (!left && !(t_app_spawn && tune().app_first) && vip_in > 0 && now - vip_in < kServedVipNs) {
       note(why_waited, v.path);
       continue;
     }
-    bool swap_only = v.tier == 4;
+    bool swap_only = v.tier == 4 && !end_left;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[v.slot];
@@ -1413,7 +1446,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
           }
           // The person waits: no restart cost is spared for it. Where a swap-out is possible
           // it is swapped out; where none is (the swapper making room), killed.
-          if (!t_no_swap_shed) swap_only = true;
+          if (!t_no_swap_shed && !end_left) swap_only = true;
         }
         strikes = since_ns < cooldown_ns + kReturnWindowNs ? std::min(rec->strikes + 1, kMaxStrikes) : 0;
       } else {
@@ -1426,7 +1459,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       }
       p.budget_shed_ns = now;
     }
-    if (try_swap_out(v.slot, v.pid, v.host)) {  // its budget_shed_ns stays set until it is out
+    if (!end_left && try_swap_out(v.slot, v.pid, v.host)) {  // its budget_shed_ns stays set until it is out
       ++killed;
       logf("ikernel: proc-budget: swapping out pid %d (%s, tier %d, age %lld s) [live %d, target %d, cap %d]", v.pid,
            v.path, v.tier, static_cast<long long>(age_ns / 1000000000LL), live, target_live, g->max_procs);
@@ -1680,6 +1713,7 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   if (live < hard_cap) return true;
 
   const char* label = argv && argv[0] && argv[1] ? argv[1] : (what ? what : "fork");
+  bool spare_spawn = false;
   {
     // One of the tuning's `spare` programs (by its path's last component, or for xpcproxy by its
     // job label's last component): it makes room as a service the app waits on does.
@@ -1689,6 +1723,7 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
         (dot && in_name_list(tune().spare, dot + 1))) {
       demand = std::max(demand, 1);
       boot_demand = std::max(boot_demand, 1);
+      spare_spawn = true;
     }
   }
   if (demand > 0) {
@@ -1761,8 +1796,12 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   live = count_live_procs(&shedding);
   for (int round = 0; live >= hard_cap; ++round) {
     if (live - shedding >= hard_cap) {
+      // A spare service is what an app waits on: SpringBoard's messages keep no daemon from it
+      // either (calaccessd, deferred while chronod and audiomxd answered SpringBoard).
+      t_app_spawn = app || spare_spawn;
       const int shed = shed_for_proc_budget(hard_cap - 1, true, round > 0 || demand > 0 || app,
                                             boot_demand > 0 || app, app || boot_demand > 0);
+      t_app_spawn = false;
       live = count_live_procs(&shedding);
       (void)shed;
     }
@@ -2030,8 +2069,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&type, act, 4);
           if (type == 3) memcpy(&watch[nwatch++], act + 8, 4);
         }
-        int32_t vip[8];
-        const int nvip = nwatch ? boot_path_pids(vip, 8) : 0;
+        int32_t vip[12];
+        const int nvip = nwatch ? boot_path_pids(vip, 12) : 0;
         if (nwatch) demand = ipc::queued_at(watch, nwatch, &demand_since, vip, nvip, &boot_demand);
       }
       spawn_gate.lock();

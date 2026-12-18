@@ -2240,8 +2240,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (a[1] == 10 && a[2] == 0x8badf00dULL) {
           logf("ikernel: terminate_with_payload: watchdog not enforced: pid %d keeps running",
                static_cast<int32_t>(a[0]));
-          char unread[1024];
-          if (ipc::describe_unread_from(static_cast<int32_t>(a[0]), unread, sizeof unread))
+          char unread[2048];
+          int32_t holders[3];
+          int nholders = 0;
+          if (ipc::describe_unread_from(static_cast<int32_t>(a[0]), unread, sizeof unread, holders, &nholders, 3))
             logf("ikernel: watchdog: pid %d's messages not yet received: %s", static_cast<int32_t>(a[0]), unread);
           else
             logf("ikernel: watchdog: pid %d has no message waiting to be received", static_cast<int32_t>(a[0]));
@@ -2249,6 +2251,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           const int32_t host = proc::host_pid_of(static_cast<int32_t>(a[0]));
           if (host > 0 && ::kill(host, kDumpSignal) == 0)
             logf("ikernel: watchdog: pid %d's threads follow", static_cast<int32_t>(a[0]));
+          // And of the processes that hold its unread messages (a daemon that does not answer:
+          // what it waits on in turn), one after another so that their lines do not mix.
+          for (int i = 0; i < nholders; ++i) {
+            usleep(400000);
+            const int32_t hh = proc::host_pid_of(holders[i]);
+            if (hh > 0 && ::kill(hh, kDumpSignal) == 0)
+              logf("ikernel: watchdog: pid %d holds pid %d's messages; its threads follow", holders[i],
+                   static_cast<int32_t>(a[0]));
+          }
           return Sys::ok();
         }
         const uint64_t k[3] = {a[0], 9, 0};

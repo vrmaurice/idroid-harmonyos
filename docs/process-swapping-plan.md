@@ -588,7 +588,9 @@ process reads budget.conf beside ikernel.log once a second and logs "proc-budget
     python3 -I scripts/devlink.py restart iconservicesagent   # SIGKILL: launchd starts it again
 
 Knobs: wait_app_ms, wait_vip_ms, wait_demand_ms, swap_answer_ms, swap_after_s, app_vip_s,
-served_vip_s, cooldown_base_ms, swap_core (0/1), keep and spare (comma lists, "-" for none;
+served_vip_s, cooldown_base_ms, swap_core (0/1), left_apps (apps not in front for app_vip_s
+when another opens: 0 kept, 1 ended as jetsam would, 2 swapped out), app_first (1: for an
+app's own spawn, SpringBoard's messages do not keep a daemon), keep and spare (comma lists, "-" for none;
 spare: never shed, and their spawns make room as the app's do). budget.conf
 stays across boots until `budget reset`. Code changes still need a rebuild and a boot: every
 iOS process is a fork of launchd's process and runs the ikernel it booted with.
@@ -607,3 +609,37 @@ Calendar's own spawn then found no slot in its 3 s: every candidate had messages
 them Spotlight and Settings, apps no longer in front. Next: an app the person has left is
 swapped out for the one being opened even with messages waiting (they wait for it, not it for
 them); Photos' main thread waits on a lock in PhotoLibraryServicesCore (assetsd).
+
+### Apps left behind, app_first, and what each app waits on (2026-12-18, later)
+
+- `left_apps` (default 1): when an app opens, an app not in front for `app_vip_s` gives its slot
+  up, ended as jetsam would end it (swapped out, it came back at SpringBoard's next message).
+  SpringBoard messages every app it knows all the time, which had kept them all.
+- `app_first` (default 1): for an app's own spawn, and for a spare service's, a daemon is not
+  kept just because SpringBoard messaged it (chronod's widget timelines, audiomxd, wifid): those
+  had left Calendar's spawn and calaccessd's with nothing to shed.
+- The processes the person waits on are SpringBoard, backboardd and the apps opened most
+  recently, up to 12. Taken in slot order (8), iOS's own helper apps (InputUI, PosterBoard,
+  WidgetRenderer, Spotlight, started again and again) filled the list and left the app just opened
+  out of it: Calendar was ended as a left app two seconds after it started.
+- At RunningBoard's watchdog ikernel also dumps the threads of up to three processes that hold
+  the app's unread messages, and for a receive right in transit names the message that carries
+  it (for a MACH_NOTIFY_PORT_DESTROYED, the process that held the right). That message's sender
+  stays the kernel: made the old holder (its pid is the audit token's), SpringBoard crashed at
+  boot.
+
+What each app's main thread waited on, and the daemon that let it open once it was `spare`:
+
+| app | waited on | spare |
+|---|---|---|
+| Settings | MobileGestaltHelper | yes, opens |
+| Notes | accountsd | yes, opens |
+| Photos | tccd | yes, opens |
+| Calendar | calaccessd, tccd, then a message to launchd (XPC pipe, msgh_id 0x77303074) unread 20 s | not enough |
+
+The spare list has a cost: each member is a slot no app can have. With linkd and calaccessd too,
+22 of the 29 slots were never shed (14 core processes and 8 spares) and nothing opened after
+Settings. The defaults are now pkd, iconservicesagent, containermanagerd(_system),
+MobileGestaltHelper, accountsd and tccd. Next: spares that give their slot up when no app has
+used them for a while, and why launchd leaves Calendar's message unread (launchd's own spawn
+waits were under 200 ms then).

@@ -75,6 +75,8 @@ struct Msg {
   int32_t sender_auid;                // audit user id at send time
   int32_t sender_asid;                // audit session id at send time
   int64_t sent_ns;                    // CLOCK_MONOTONIC when it was queued (the budget's demand)
+  int32_t pd_holder_pid;              // MACH_NOTIFY_PORT_DESTROYED: who held the right (logs only;
+                                      // the sender stays the kernel, pid 0 in the audit token)
 };
 
 struct NotifyRef {
@@ -206,7 +208,7 @@ struct Ipc {
   uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
   uint64_t io_object[kMaxIoObjects];  // the port of each registry entry, by its node: a port_key (0: none yet)
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
-  int32_t vip_pids[8];  // set by the process budget (proc.cpp: boot_path_pids)
+  int32_t vip_pids[12];  // set by the process budget (proc.cpp: boot_path_pids)
   int32_t nvip;
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
@@ -771,7 +773,7 @@ void enqueue(uint32_t id, Msg* m) {
     tk.last_in_ns = now;
     ++tk.msgs_in;
     const int nv = __atomic_load_n(&g->nvip, __ATOMIC_RELAXED);
-    for (int i = 0; i < nv && i < 8 && m->sender_pid > 0; ++i)
+    for (int i = 0; i < nv && i < 12 && m->sender_pid > 0; ++i)
       if (g->vip_pids[i] == m->sender_pid) tk.vip_in_ns = now;
     if (tk.swapped.load(std::memory_order_acquire) && !tk.wanted.exchange(1, std::memory_order_acq_rel))
       swapin::wake_swapper();
@@ -857,6 +859,10 @@ void kill_port(uint32_t id, bool wake_self) {
     p.pd_notify = {};
     if (n.port != id && notify_alive(n)) {
       leave_sets(id);
+      // Who held it, for the logs: an app waiting on a service whose right travels back to
+      // launchd this way is told whose it was (describe_unread_from).
+      const int32_t holder =
+          p.recv_task >= 0 && p.recv_task < static_cast<int32_t>(kMaxTasks) ? g->tasks[p.recv_task].pid : 0;
       p.recv_task = -1;
       p.hook_task = -1;
       Msg* m = shm::make<Msg>();
@@ -870,6 +876,7 @@ void kill_port(uint32_t id, bool wake_self) {
       m->descs[0].port = id;
       m->body_len = 0;
       m->body = nullptr;
+      m->pd_holder_pid = holder;
       enqueue(n.port, m);
       return;
     }
@@ -1783,7 +1790,7 @@ void task_set_swapped(int t, bool on) {
 
 void set_vip_pids(const int32_t* pids, int n) {
   if (!g) return;
-  n = std::min(n, 8);
+  n = std::min(n, 12);
   for (int i = 0; i < n; ++i) g->vip_pids[i] = pids[i];
   __atomic_store_n(&g->nvip, n, __ATOMIC_RELEASE);
 }
@@ -2943,7 +2950,8 @@ int waiting_for(int32_t pid, int64_t since_ns, int64_t* oldest_ns, const int32_t
   return n;
 }
 
-int describe_unread_from(int32_t pid, char* out, size_t cap) {
+int describe_unread_from(int32_t pid, char* out, size_t cap, int32_t* rpids, int* nrpids, int rcap) {
+  if (nrpids) *nrpids = 0;
   if (!cap) return 0;
   out[0] = 0;
   timespec ts;
@@ -2966,9 +2974,35 @@ int describe_unread_from(int32_t pid, char* out, size_t cap) {
     ++n;
     const int32_t rpid =
         p.recv_task >= 0 && p.recv_task < static_cast<int32_t>(kMaxTasks) ? g->tasks[p.recv_task].pid : -1;
-    const int w = snprintf(out + pos, cap - pos, "%sport %u -> pid %d%s: %d msg, oldest %lld ms", pos ? "; " : "", id,
-                           rpid, p.recv_task >= 0 && g->tasks[p.recv_task].swapped.load() ? " (swapped)" : "", mine,
-                           oldest ? static_cast<long long>((now - oldest) / 1000000) : -1LL);
+    if (rpids && nrpids && rpid > 1 && rpid != pid && !g->tasks[p.recv_task].swapped.load()) {
+      bool seen = false;
+      for (int i = 0; i < *nrpids; ++i) seen = seen || rpids[i] == rpid;
+      if (!seen && *nrpids < rcap) rpids[(*nrpids)++] = rpid;
+    }
+    // A receive right in transit: the message that carries it, where it waits and who sent it
+    // (for a MACH_NOTIFY_PORT_DESTROYED, msgh_id 69, the process that held the right and ended).
+    char via[96] = "";
+    if (rpid < 0) {
+      for (uint32_t c = 1; c < g->port_hi && c < kMaxPorts && !via[0]; ++c) {
+        const Port& cp = g->ports[c];
+        if (!cp.used || !cp.count) continue;
+        for (const Msg* m = cp.head; m && !via[0]; m = m->next)
+          for (uint32_t d = 0; d < m->ndesc; ++d) {
+            const Desc& ds = m->descs[d];
+            bool has = (ds.type == 0 || ds.type == 4) && ds.port == id;
+            for (uint32_t k = 0; ds.type == 2 && ds.ports && k < ds.count && !has; ++k) has = ds.ports[k] == id;
+            if (!has) continue;
+            const int32_t cr = cp.recv_task >= 0 && cp.recv_task < static_cast<int32_t>(kMaxTasks)
+                                   ? g->tasks[cp.recv_task].pid : -1;
+            snprintf(via, sizeof via, " (its right in msgh_id %u from pid %d, queued at port %u of pid %d)", m->id,
+                     m->pd_holder_pid ? m->pd_holder_pid : m->sender_pid, c, cr);
+            break;
+          }
+      }
+    }
+    const int w = snprintf(out + pos, cap - pos, "%sport %u -> pid %d%s%s: %d msg, oldest %lld ms", pos ? "; " : "",
+                           id, rpid, p.recv_task >= 0 && g->tasks[p.recv_task].swapped.load() ? " (swapped)" : "",
+                           via, mine, oldest ? static_cast<long long>((now - oldest) / 1000000) : -1LL);
     if (w <= 0 || pos + static_cast<size_t>(w) >= cap) break;
     pos += static_cast<size_t>(w);
   }

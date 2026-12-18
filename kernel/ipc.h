@@ -44,7 +44,9 @@ bool task_take_wanted(int t);
 void set_vip_pids(const int32_t* pids, int n);
 // Ports holding messages that `pid` sent and nobody has received yet, with who should: what a
 // process that is not getting on waits for. Returns how many ports.
-int describe_unread_from(int32_t pid, char* out, size_t cap);
+// `rpids` (room for `rcap`): the distinct receivers among them, launchd and nobody left out.
+int describe_unread_from(int32_t pid, char* out, size_t cap, int32_t* rpids = nullptr, int* nrpids = nullptr,
+                         int rcap = 0);
 int64_t vip_in_ns(int32_t pid);
 void task_set_wanted(int t);
 uint64_t task_next_timer(int t);
