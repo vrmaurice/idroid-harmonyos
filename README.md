@@ -1,173 +1,222 @@
-<p align="center">
-  <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
-</p>
-
-<h1 align="center">iDroid</h1>
+<h1 align="center">iDroid for HarmonyOS NEXT</h1>
 
 <p align="center">
-  Run unmodified iOS natively on Android, inside an ordinary app.<br>
+  An unofficial port of <a href="https://github.com/tiann/iDroid">iDroid</a> to HarmonyOS NEXT:<br>
+  run unmodified iOS natively on a Huawei phone, inside an ordinary app.<br>
   No flashing. No root. No CPU emulation.
 </p>
 
 <p align="center">
-  <a href="https://idroid.run/">Website</a> ·
-  <a href="https://github.com/tiann/iDroid/releases/latest">Download APK</a> ·
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Demo Video</a> ·
-  <a href="KNOWN-ISSUES.md">Known Issues</a> ·
-  <a href="https://github.com/tiann/iDroid/discussions">Discussions</a>
+  <a href="#status">Status</a> ·
+  <a href="#what-has-been-done">What has been done</a> ·
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="#building">Building</a> ·
+  <a href="https://github.com/tiann/iDroid">Upstream iDroid</a> ·
+  <a href="KNOWN-ISSUES.md">Known Issues</a>
 </p>
 
 ---
 
-iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
-on your phone's arm64 CPU, inside an ordinary app, without root or flashing. There is no CPU
-emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's XNU kernel.
+This repository is a **fork of [tiann/iDroid](https://github.com/tiann/iDroid)**. iDroid runs
+the user space of an unmodified iOS firmware (iOS 27.2.1 / 24B156, `iPhone14,7`) on arm64
+Android, with no CPU emulation and no hypervisor: a small program, `ikernel`, stands in for
+Apple's XNU kernel and answers the system calls, Mach IPC and IOKit requests of iOS processes,
+which run as ordinary Linux processes. The ideas, `ikernel`, `fwprep` and the GPU stack are the
+upstream authors' work; this fork adds what is needed to make them run on **HarmonyOS NEXT**.
 
-> **Work in progress.** Expect rough edges and missing features. iDroid contains no Apple
-> software: the app downloads the firmware directly from Apple's servers onto your device.
+> **Work in progress, research-grade.** iOS boots to the Home Screen on one test device and a
+> few apps open. Most apps still do not. Do not expect a usable phone yet.
+> This repository contains no Apple software: the app downloads the firmware directly from
+> Apple's servers onto your device.
 
-## Demo
+## Why HarmonyOS NEXT is a different target
 
-<p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">
-    <img src="https://img.youtube.com/vi/Af5EwiU-crM/maxresdefault.jpg" alt="iOS 27.2 running on Android in an ordinary app" width="600">
-  </a>
-</p>
+HarmonyOS NEXT has no Android runtime of its own. Android apps run in a compatibility
+container (DroiTong, also called AnCo, `anco_hmos`), which looks like Android 16 but is not
+one. On the test device it differs from a phone running Android in ways that break upstream
+iDroid's assumptions:
 
-<p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Watch on YouTube Shorts: iOS 27.2 running on Android in an ordinary app</a>
-  · Interactive preview at <a href="https://idroid.run/">idroid.run</a>
-</p>
+| Area | What the container does | What this fork does about it |
+| --- | --- | --- |
+| **Process cap** | Android's phantom-process limit (32) is enforced and cannot be lifted: there is no Developer options page and no ADB. `launchd` is SIGKILLed as soon as the app has about 31 live processes, and iOS wants 60 or more. | A process budget with demand admission and tiered shedding (29 host processes). On top of it, **process swapping**: idle iOS processes are frozen and saved, and their host process ends, so iOS sees all its processes while the host never sees more than the cap. |
+| **Address space** | 39-bit user VA. The kernel maps `[vdso]` and `brk` inside the range upstream reserves for guests, and answers `EFAULT` rather than `EEXIST` when a fixed mapping collides with it. | `ikernel` is linked at 256 GiB, `mmap` of large anonymous regions is redirected to 336–448 GiB with retry, and host holes in the guest window are skipped. |
+| **System call trapping** | The container's seccomp policy refuses `SECCOMP_RET_TRAP`. | Guest `svc #0x80` instructions are rewritten at load time to a `UDF` that traps through `SIGILL` into the same dispatcher. |
+| **Pointer authentication** | Kirin 9020 has `FEAT_FPAC` without `FEAT_FPACCOMBINE`, and the PAC keys cannot be turned off. Failed `AUT*` instructions trap, and `BLRAA`/`RETAA` on unsigned pointers poison the PC. | `fwprep` turns the HINT-space PAC instructions into `NOP`s, `ikernel` emulates the rest on `SIGILL`, and poisoned instruction fetches from untouched binaries (`libcorecrypto`, so FIPS self-tests pass) are recovered. |
+| **Mach fileports** | `recvmsg(MSG_PEEK)` drops `SCM_RIGHTS` file descriptors. | Receive and re-enqueue the descriptor atomically instead of peeking. |
+| **GPU** | Maleoon 920 exposes Vulkan 1.3 but not `shaderInt64`, which `metal2vulkan` requires, and has no Mesa driver. | Hardware rendering is refused honestly and iOS draws on the CPU. |
+| **Surface throttling** | 90 Hz redraws of the boot screen flooded the container's compositor and froze the UI. | The boot overlay updates at 1 Hz, with live telemetry and a **Share logs** button. |
 
-## What it can do
+Every one of these fallbacks is switched on by a capability probe at startup
+(`ikernel --check-caps`, `ikernel --probe-host`), so a phone running ordinary Android takes
+the same fast path as upstream.
 
-- **Ordinary app, no flashing or root.** Your Android system and data stay untouched.
-  Switching away keeps iOS running in the background; force-stopping or uninstalling the app
-  shuts it down cleanly.
-- **Native speed.** iOS code runs directly on your phone's CPU with no instruction
-  translation. After initial setup, iOS boots to the Home Screen in under a minute.
-- **Hardware-accelerated graphics (up to 120 FPS).** On supported GPUs, Metal runs on your
-  phone's GPU via Vulkan at up to your screen's refresh rate; otherwise iOS falls back to
-  CPU rendering.
-- **Full-screen touch, gestures, keys, and sound.** Displays edge-to-edge around camera
-  cutouts, supports iOS edge swipes (Home, Control Center) and Android volume keys, and
-  plays iOS audio through your speaker.
-- **Internet access.** iOS apps share your Android device's outbound network connection,
-  while internal listening services stay confined to loopback.
-- **Install `.ipa` apps.** Share an `.ipa` file to iDroid or open it with *"Install in
-  iOS"* to install unencrypted builds onto the Home Screen. (App Store downloads are
-  encrypted and will not run.) The same installer accepts IPA-format `.tipa` files.
-  For downloads inside iOS, install **iDroid Assistant** in Android settings
-  within iDroid, then share a file from Files to iDroid and confirm in iOS.
-  This does not provide TrollStore privileges.
+Details, file by file: [docs/harmonyos-droitong.md](docs/harmonyos-droitong.md).
 
-## How it works
+## Status
 
-Android phones and iPhones share the arm64 architecture, so iDroid replaces only the kernel:
+Test device: **Huawei Pura X (`VDE-AL10`)**, Kirin 9020, 16 GB RAM, HarmonyOS 7.0.0.111,
+DroiTong with Android 16 / API 36, Linux 6.6.98.
 
-- **`ikernel` plays XNU.** Every system call iOS makes is intercepted via `seccomp` and
-  answered by `ikernel` (BSD calls, Mach IPC, IOKit, and more).
-- **Real processes.** Each iOS process runs as a Linux process inside the app's sandbox,
-  sharing kernel state through shared memory.
-- **Metal on your GPU.** On supported GPUs, Metal is translated to Vulkan through
-  [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and `metal2vulkan`, with CPU
-  rendering as fallback.
-- **Hardware described, not emulated.** The display, touch, volume keys, speaker, and motion
-  sensors (accelerometer, gyroscope, magnetometer, with device motion and which way up the
-  phone is held, so the screen turns with it) are exposed directly to iOS as its own devices.
-
-For technical details, see [docs/architecture.md](docs/architecture.md) and
-[gpu/README.md](gpu/README.md).
-
-## Requirements
-
-The in-app setup guide checks your device automatically. See
-[KNOWN-ISSUES.md](KNOWN-ISSUES.md) for current device and GPU compatibility.
-
-| Requirement | Details |
+| | |
 | --- | --- |
-| **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
-| **Memory** | 6 GB RAM for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available. |
-| **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Optional. Vulkan hardware rendering needs Android 11 or later and a supported GPU. Otherwise iOS draws on the CPU. |
-| **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
+| Device check, firmware download and preparation | Works. 10.8 GB firmware prepared, Data volume formatted. |
+| `launchd` and the core iOS 27.2.1 stack | Boots. FIPS self-tests, `SpringBoard`, `backboardd`, `installd`, `securityd` and the rest start with no iOS crash. |
+| Display, touch, audio, volume | Up: real iOS boot logo and Home Screen on the phone's display. |
+| Home Screen | **Reached.** |
+| Opening apps | **Partial.** Settings and Clock opened. In a run of five apps (Settings, Notes, Clock, Calendar, Photos) only Clock opened: the others hit RunningBoard's 20 s scene-create watchdog while their services waited for a process slot. |
+| Hardware graphics | Not on this device (Maleoon 920). CPU rendering. |
+| Other HarmonyOS devices | Untested. |
 
-## Getting started
+## What has been done
 
-1. Download the latest `iDroid-*.apk` from
-   [Releases](https://github.com/tiann/iDroid/releases/latest), install it, and open it.
-   Untested builds of the latest code, made at every change, are the
-   [beta](https://github.com/tiann/iDroid/releases/tag/beta) pre-release; turn on
-   **Settings → Beta builds** to be offered them in the app.
-2. Follow the first-run setup guide:
-   - **Check device:** checks processor, kernel, memory, storage, and GPU.
-   - **Allow processes:** lifts Android's child-process ("phantom process") limit
-     (Developer options on Android 13+, ADB on Android 12) and allows background running.
-   - **Get firmware:** downloads the required firmware (~11 GB, resumable) from Apple's
-     servers, or lets you pick a local IPSW file already on your phone.
-   - **Prepare:** unpacks and prepares the firmware on the phone (about two minutes).
-3. **Boot iOS.** The first boot takes a few minutes at the Apple logo, like setting up a
-   newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
-   (there is no lock screen, and the side button does not lock).
+**1. Measuring the host instead of assuming it.** Five rounds of on-device probes
+(`kernel/compat/host_probe.cpp`) established the virtual address layout, seccomp, PAC, fileport
+and process-creation behaviour above. Every workaround is gated on the result.
 
-### Running in Docker
+**2. A bootable build for HarmonyOS.** `libikernel.so`, `libfwprep.so`, the GPU host and the
+iOS-side daemons (audio, DNS bridge, installer, location) build into one signed APK, offline,
+in about 10 seconds ([docs/harmonyos-build-guide.md](docs/harmonyos-build-guide.md)). The app
+reports the container's limits honestly in its setup guide (an amber "constrained" mode) and
+adds a host compatibility probe and **Share logs**.
 
-You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
-(via OrbStack, Docker Desktop, or Colima) with at least 8 GB of RAM available to Docker
-(on macOS, allocate at least 8 GB to the Docker VM) and ~40 GB free disk:
+**3. Getting iOS to start on this CPU.** PAC handling for `FEAT_FPAC` without
+`FEAT_FPACCOMBINE`, seccomp-free system call trapping, a high-VA link base and fileport
+fallback (see the table above). With those, `newfs_apfs` formats the Data volume and
+`launchd`, `Obliterator`, `MSUEarlyBootTask` and `FIPS_POST` pass.
+
+**4. Fixing upstream concurrency bugs that the slower boot exposed.** `fork()` in Bionic's
+static libc did not lock `stdio`'s `sglue_mutex`, so about 10% of forked `xpcproxy` children
+deadlocked inside `sysconf(_SC_NPROCESSORS_CONF)`. Reduced from 57 stalled processes to 0 by
+caching the CPU count before the first fork and replacing `fopen("/proc/meminfo")`; a code
+signing lock is now held across `fork()` as well.
+
+**5. Living inside 29 processes.** A serialized spawn gate, demand admission from `launchd`'s
+watched ports, XNU-style dirty tracking (clean idle-exit daemons go first), protected core
+daemons, and a pruned `launchd` job list for constrained hosts (`fwprep job
+-constrained-procs`). Together they took `launchd` from being killed within 75 seconds to
+staying up, and the phone to the Home Screen. It still evicts hundreds of processes in a few
+minutes, which is what swapping is meant to end.
+
+**6. Process swapping** ([docs/process-swapping-plan.md](docs/process-swapping-plan.md)):
+
+| Phase | What | State |
+| --- | --- | --- |
+| 0. Measure | A census of what a swap must keep and what rules a process out. | Done. Every thread of every process was parked in a restartable call, and no blockers among the non-core daemons: go. |
+| 1. Freeze and thaw in place | Stop every thread at a safe point and rewind blocked calls to their trap instruction. | Done. 588 of 603 freezes on the phone succeeded in 2–4 ms with no crash; the 15 failures were workloop sync waits, fixed in phase 2. |
+| 2. Serialize kernel state | A swap record (kqueues, workqueues, psynch, ulock, IOKit, memory entries, sockets, signals and more), torn down and rebuilt in place. | Done. 353 of 353 freezes rebuilt and verified. |
+| 3. Real swap | Memory into memfds, descriptors handed to `launchd`'s process, silent exit, fork-from-`launchd` restore. | Done. Swap-in takes 85–210 ms; `distnoted`, `tccd`, `keybagd` and `notifyd` come back and keep answering. |
+| 4. Triggers and budget | Wake on message, signal, timer or socket data; swapping as the budget's first choice, eviction as the fallback. | Written. 7-minute run: 33 swap-outs, 29 swap-ins on demand, none failed, no host fault, no guest crash. |
+| 5. Hardening | Guest and ABI tests for restartable calls; soak runs. | Not started. |
+
+**7. Opening apps.** RunningBoard's watchdog terminations are not enforced (as under a
+debugger), the app being opened and the services it waits on get slots first, and idle core
+daemons may be swapped out but not killed when someone is waiting. Settings now opens and stays
+open (102 swap-outs and 97 swap-ins in that run, no failed restore, no crash).
+
+**8. A developer link** (`scripts/devlink.py`, `DevLink.java`): logs, live log, APK updates,
+screenshots, swap drills and a Home-button command over Wi-Fi, for a phone where ADB is not
+available.
+
+## Roadmap
+
+Ordered by what stands between the current state and a phone that is usable. Items marked
+*idea* have not been investigated yet.
+
+### Now: make apps open reliably
+
+- [ ] Make an app's whole launch set fit. Today it queues behind ~20 churning services and
+      daemons waiting to be swapped back in; budget priorities alone did not fix it (five apps
+      in a row: one opened, 8 watchdogs, 333 kills, 151 swaps).
+- [ ] Cut down the churn: services that `launchd` restarts after the budget kills them, and
+      boot-time daemons that are killed during their grace period.
+- [ ] Wake triggers that are still missing: `task_for_pid` and memory access to a swapped task.
+- [ ] Diagnose the Notes crash (guest `SIGSEGV`) and the one-off `chronod` host `SIGSEGV` in
+      `kevent::workloop_collect` after a swap attempt.
+- [ ] Find out why a tap on an icon sometimes starts no app process (touch path, not swapping).
+
+### Next: stability and testing
+
+- [ ] Process swapping phase 5: guest and ABI tests for restartable calls, swap-in-a-loop tests,
+      emulator runs with a forced low cap (`--max-procs 20`), multi-hour soak on the phone.
+- [ ] Swap more kinds of process (anything holding a GPU context, fileport, POSIX lock, armed
+      interval timer or host link stays resident today).
+- [ ] First-boot data migration (49 system apps) on the phone: measure and shorten it.
+- [ ] Check the **Share logs** and setup flows on a clean install, and write the HarmonyOS
+      user guide.
+
+### Later: close the gap with upstream
+
+- [ ] **GPU.** Maleoon 920 lacks `shaderInt64`. *Idea:* see whether `metal2vulkan` can avoid
+      `PhysicalStorageBuffer64` addressing on such drivers; otherwise stay on CPU rendering and
+      make it faster.
+- [ ] Other HarmonyOS devices and chips (*idea*: probe results from more phones through
+      `ikernel --probe-host`).
+- [ ] Camera, location, clipboard and IPA-install bridges on HarmonyOS (upstream's Android
+      bridges have not been tried here).
+- [ ] Rebase on upstream `main`. This fork branched from upstream at `73f1507` and upstream is
+      several hundred commits ahead; the compatibility layer is gated by capability flags to
+      keep that merge small.
+- [ ] Upstream what is generic: the `fork()` deadlock fixes, the capability probe, and the
+      seccomp-free trapping are not HarmonyOS-specific.
+- [ ] Give the fork its own app name, package name and icon before publishing a build
+      ([TRADEMARKS.md](TRADEMARKS.md)).
+
+## Building
+
+The HarmonyOS build is the Android build plus the constrained-host options; the guide has the
+exact commands, the cached offline toolchains and the signing-key warning (a differently signed
+APK forces an uninstall in the container, which deletes the 10.8 GB firmware):
+
+- [docs/harmonyos-build-guide.md](docs/harmonyos-build-guide.md): `ikernel`, `libfwprep.so`
+  and the signed APK in about 10 s, offline.
+- [docs/building.md](docs/building.md) and [docs/development.md](docs/development.md):
+  toolchains, tests and `ikernel` options (shared with upstream).
 
 ```sh
-docker run --rm -it \
-  --platform linux/arm64 \
-  --security-opt seccomp=unconfined \
-  -p 127.0.0.1:8080:8080 \
-  -v idroid-data:/data \
-  ghcr.io/tiann/idroid:latest
+scripts/build.sh          # ikernel -> build/android/ikernel
+scripts/build-apk.sh      # APK -> build/apk/idroid.apk
+scripts/test-guest.sh     # self-checking guest and host tests
 ```
 
-The image contains no Apple firmware: on first start, it downloads the required iOS
-firmware (~11 GB) from Apple's servers into the `idroid-data` volume and prepares the
-rootfs; subsequent runs reuse that volume. Once booted, open http://127.0.0.1:8080 for the
-interactive web viewer. See [Dockerfile](Dockerfile) and
-[docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
-components.
-
-### Troubleshooting & bug reports
-
-Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. To share logs for a bug
-report, long-press iDroid's icon → **Settings** → **Share logs** right after the problem
-(before reopening the app, as each boot overwrites the log) and attach the ZIP to a
-[bug report](https://github.com/tiann/iDroid/issues/new/choose).
+On this host the app starts `ikernel` with `--max-procs 27` and `fwprep job
+-constrained-procs` automatically when the setup guide detects the sealed container.
 
 ## Documentation
 
-Want to build iDroid from source, inspect how it works, or contribute?
-
 | Document | Contents |
 | --- | --- |
-| [docs/building.md](docs/building.md) | Building from source, deploying from a computer, and host-side firmware setup |
-| [docs/development.md](docs/development.md) | Running tests, `ikernel` options, remote panel/audio tools, and debugging |
-| [docs/architecture.md](docs/architecture.md) | System internals, Android app details, host links, and repository layout |
-| [gpu/README.md](gpu/README.md) | Hardware rendering, GPU build, tests, and frame-rate benchmarks |
-| [docs/gpu/README.md](docs/gpu/README.md) | GPU engineering notes and driver workarounds |
-| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | Known issues, device requirements, and GPU support status |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Licensing rules, DCO sign-off, and clean-room policy |
+| [docs/harmonyos-droitong.md](docs/harmonyos-droitong.md) | The HarmonyOS port: probe results, compatibility matrix, every change by file |
+| [docs/harmonyos-progress-log.md](docs/harmonyos-progress-log.md) | Chronological device test log, root causes and fixes |
+| [docs/process-swapping-plan.md](docs/process-swapping-plan.md) | Process swapping: design, phases and results from the phone |
+| [docs/harmonyos-build-guide.md](docs/harmonyos-build-guide.md) | Fast offline builds |
+| [docs/architecture.md](docs/architecture.md) | `ikernel`, the app, host links and repository layout (upstream) |
+| [gpu/README.md](gpu/README.md) | Hardware rendering, GPU build and tests (upstream) |
+| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | Known issues, device requirements, GPU support (upstream, Android) |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Licensing rules, DCO sign-off, clean-room policy |
+
+## Upstream
+
+All credit for the project goes to the [iDroid authors](https://github.com/tiann/iDroid), whose
+README, demo video, releases and issue tracker cover the Android version: requirements,
+the in-app setup guide, running in Docker, installing `.ipa` files, and hardware-accelerated
+Metal on supported GPUs. Metal on Vulkan comes from
+[reims-vgpu](https://github.com/steelbrain/reims-vgpu) and `metal2vulkan`.
 
 ## Legal
 
-iDroid is an independent project, not affiliated with or endorsed by Apple or Google.
-iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.
+This is an independent fork, not affiliated with or endorsed by the iDroid project, Apple,
+Google or Huawei. iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of
+Google LLC; HarmonyOS and Huawei are trademarks of Huawei Technologies Co., Ltd.
 
 This repository contains no firmware and no code of Apple's. `kernel/gen/` holds names of
 system calls and MIG routines taken from the tables in Apple's open-source XNU;
 `gpu/bundle/compat/` declares a few calls and records as those sources give them, and names
-one class of the firmware's IOGPU framework, for the link.
+one class of the firmware's IOGPU framework, for the link. The firmware is Apple's software,
+under Apple's license; complying with that license is up to you.
 
-The Android robot in the app's icon and boot picture is reproduced or modified from work
-created and shared by Google and used according to terms described in the
-[Creative Commons 3.0 Attribution License](https://creativecommons.org/licenses/by/3.0/).
-The apple is the project's own drawing.
+The name "iDroid" and the project's picture are reserved by the upstream project
+([TRADEMARKS.md](TRADEMARKS.md)); a fork may say it is "a fork of iDroid" and must take a name
+and an icon of its own before publishing a build.
 
 ## License
 
@@ -179,10 +228,6 @@ of the License, or (at your option) any later version ([LICENSE](LICENSE)). It i
 distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
 implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. Each source file
 names its license on its first line (`SPDX-License-Identifier`).
-
-As section 7(e) of the GPL allows, the license grants no rights under trademark law to the
-name "iDroid" or to the project's picture: a changed version takes a name and an icon of its
-own ([TRADEMARKS.md](TRADEMARKS.md)).
 
 Other people's work in the repository and in the app stays under its own license:
 
