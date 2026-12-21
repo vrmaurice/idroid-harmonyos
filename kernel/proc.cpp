@@ -195,7 +195,11 @@ const char kDefaultSpare[] =
     "pkd,iconservicesagent,containermanagerd,containermanagerd_system,MobileGestaltHelper,com.apple.mobilegestalt.xpc,"
     "accountsd,tccd,installcoordinationd,"
     // The media server: SpringBoard's main thread waits on its lock (MediaExperience) at boot.
-    "audiomxd";
+    "audiomxd,"
+    // iDroid's own daemons. idroid-installd says when the Home Screen is up (HomeReady.java)
+    // and installs IPAs: shed as idle 2 s after its start, it never said it, on every boot.
+    // idroid-dns is iOS's resolver here: it was shed up to 23 times a boot.
+    "idroid-installd,idroid-dns";
 const char kDefaultKeep[] =
     "notifyd,configd,cfprefsd,distnoted,lsd,containermanagerd,containermanagerd_system,usermanagerd,"
     "securityd,trustd,iconservicesagent,tccd,profiled,fontservicesd,pasteboardd,MobileGestaltHelper,"

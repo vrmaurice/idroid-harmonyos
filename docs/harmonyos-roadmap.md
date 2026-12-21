@@ -34,16 +34,35 @@ The only exception is a regression that stops iOS booting.
 
 ## Milestone 0 — Stable base and measurements
 
-- [ ] Review the uncommitted `kernel/proc.cpp` process-budget work (APKs 553–556) and commit it, with sign-off
+- [x] Review the uncommitted `kernel/proc.cpp` process-budget work (APKs 553–556) and commit it, with sign-off
       and only on the user's OK. Covers: helper yielding after the first app, the boot-starvation escape, and
       audiomxd added to the spare list.
-- [ ] Timestamp ikernel log lines (seconds since app start) so every log can be measured.
-- [ ] Measurement script over a log zip or the live log. It reports:
+- [x] Timestamp ikernel log lines: `--log-time`, passed by the app on a constrained host, gives seconds since the
+      boot began. The app writes its stages (`app: ikernel started`, `first frame`, `home screen ready`, `tap`) on the
+      same clock.
+- [x] Measurement script over a log zip or the live log (`scripts/boot-times.py`). It reports:
   - time to launchd, backboardd's first frame, Apple logo, SpringBoard, Home Screen
   - sheds per boot and per minute when idle
   - each app's time from tap to first frame
-- [ ] Record a baseline of 3 boots on the current build in this file.
-- [ ] Dev link: a command to open an app by bundle id and go Home, so the app loop can be scripted.
+- [ ] Record a baseline of 3 boots on the current build in this file. So far (APKs 557–558, 2026-12-21):
+
+      | Stage | 557 | 558 |
+      | --- | --- | --- |
+      | ikernel started | 1.4 s | 1.4 s |
+      | launchd first runs | 22.1 s | — |
+      | SpringBoard / backboardd first run | 28.3 / 28.9 s | — |
+      | first frame (Apple logo) | 33.1 s | 31.1 s |
+      | `home-ready` signal | never (installd killed) | 110.5 s, but the logo was still up at ~173 s |
+      | Home Screen visible | ≤ 9 min (not timed) | not timed (the app was left at ~173 s) |
+      | sheds / host kills | 170 / 170 | — |
+- [ ] A reliable "Home Screen visible" stage. installd's `home-ready` fires while the logo is still up, so the
+      measurement needs to read the screen (for example, the first frame after the logo's frames stop) or a later
+      SpringBoard signal.
+- [x] iDroid's own guest daemons on the spare list (APK 558): idroid-installd was killed 2 s after its start on
+      every boot, so `home-ready` never came and the boot-screen buttons stayed over the Home Screen. idroid-dns
+      was killed up to 23 times a boot.
+- [x] Dev link: `devlink.py tap X Y` and `devlink.py open NAME` (Home, then a tap on the icon), so the app loop can be
+      scripted.
 - [ ] Control run on the emulator (AVD `idroid`, no process cap), to tell cap problems from iDroid problems.
 
 ## Milestone 1 — Faster boot
@@ -57,6 +76,9 @@ What we know:
 
 To do:
 - [ ] Profile the time from app start to logo: app start → fwprep → ikernel → launchd → backboardd first frame.
+      **Found:** 19 s with nothing logged between ikernel's setup (2.9 s) and launchd's first instruction (22.1 s).
+- [ ] The logo appears at about 31 s here (first frame), but the user sees it at about 2:30. Find out what the
+      user's clock counts: a cold app start, the firmware check, or something before the boot.
 - [ ] Profile logo → Home Screen: which daemons SpringBoard waits on, and for how long.
 - [ ] Disable more daemons the Home Screen and must-work apps don't need (fwprep `launchdConstrainedDisabledLabels`).
       Start with the top churners in the shed counts.
@@ -164,5 +186,7 @@ Done when Goal 2 holds.
 
 ## Log
 
+- 2026-12-21: Milestone 0 tooling landed (`--log-time`, app stage marks, `boot-times.py`, `devlink.py tap/open`).
+  APK 558 adds idroid-installd and idroid-dns to the spare list.
 - 2026-12-21: roadmap written. APK 556 boots to the Home Screen in about 4½ min. Photos opens. Settings after Photos
   fails (Milestone 3).
