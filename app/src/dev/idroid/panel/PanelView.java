@@ -1468,6 +1468,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         link.key(PanelLink.USAGE_HOME, false);
     }
 
+    /**
+     * A tap at (x, y), each 0..1 of the panel (the dev link's "tap"), with the last finger
+     * slot, which a person's hand rarely reaches. False: iOS is not on the panel.
+     */
+    boolean tap(float x, float y) {
+        if (!showsIos()) return false;
+        final int f = MAX_FINGERS - 1;
+        final float tx = Math.max(0f, Math.min(1f, x)), ty = Math.max(0f, Math.min(1f, y));
+        link.touch(0, f, PanelLink.DOWN, tx, ty, false);
+        postDelayed(() -> link.touch(0, f, PanelLink.UP, tx, ty, false), 80);
+        return true;
+    }
+
     /** iOS is on the panel, to take a back gesture. */
     boolean showsIos() {
         if (link == null || !panelOn || waking) return false;

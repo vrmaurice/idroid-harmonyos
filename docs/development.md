@@ -91,6 +91,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | Option | Effect |
 | --- | --- |
 | `--log trap,missing,load,vm,path,enter,caller,frames` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited |
+| `--log-time MS` | Starts every log line with `[seconds]` since MS, a `CLOCK_BOOTTIME` instant in milliseconds (Android's `elapsedRealtime`; `0`: ikernel's start). The app passes its boot's start on a constrained host, and writes its own boot stages (`app: ...`) on the same clock |
 | `--only PROG,…` | Trace only the named programs |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--system-env K=V` | Add an environment variable to every program, whatever `--only` names (the app passes the GPU's settings this way, so tracing a few programs leaves rendering alone) |

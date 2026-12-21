@@ -11,6 +11,13 @@ set -e
 L="${1:?usage: scripts/triage-log.sh ikernel.log}"
 [ -f "$L" ] && [ -r "$L" ] || { echo "cannot read log: $L" >&2; exit 1; }
 export LC_ALL=C
+# --log-time lines start "[seconds] ": read them without it.
+if head -c 4096 "$L" | grep -qaE '^\[[0-9]+\.[0-9]+\] '; then
+  T=$(mktemp)
+  trap 'rm -f "$T"' EXIT
+  sed -E 's/^\[[0-9]+\.[0-9]+\] //' "$L" >"$T"
+  L=$T
+fi
 section() { printf '\n== %s\n' "$1"; }
 count() { sort | uniq -c | sort -rn | head -n "${1:-30}"; }
 

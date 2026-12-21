@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 
 #include "battery.h"
@@ -50,7 +51,7 @@ namespace {
 
 void usage() {
   fprintf(stderr,
-          "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
+          "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [--log-time MS] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "/guest/program [args...]\n");
@@ -143,6 +144,13 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--max-procs") && i + 1 < argc) max_procs = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--log-time") && i + 1 < argc) {
+      // MS: the origin as CLOCK_BOOTTIME milliseconds (Android's elapsedRealtime); 0: now.
+      const long long ms = atoll(argv[++i]);
+      struct timespec ts;
+      clock_gettime(CLOCK_BOOTTIME, &ts);
+      g_log_origin_ns = ms > 0 ? ms * 1000000LL : static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+    }
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {

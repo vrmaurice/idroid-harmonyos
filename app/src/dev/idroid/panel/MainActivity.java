@@ -337,6 +337,13 @@ public final class MainActivity extends Activity {
         if (panel != null) panel.home();
     }
 
+    /** A tap on iOS's screen at (x, y), each 0..1 (the dev link's "tap"). UI thread. */
+    void tapPanel(float x, float y) {
+        if (panel == null || !panel.tap(x, y)) return;
+        Kernel.mark(Kernel.stats, android.os.SystemClock.elapsedRealtime(),
+                String.format(java.util.Locale.ROOT, "tap %.3f,%.3f", x, y));
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK

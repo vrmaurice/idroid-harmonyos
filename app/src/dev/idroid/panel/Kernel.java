@@ -28,6 +28,9 @@ final class Kernel {
      */
     static volatile int panelPort = PanelLink.PORT;
     static volatile BootStats stats;
+    // With --log-time (a constrained host): ikernel.log, where the app writes its boot stages
+    // on ikernel's clock (scripts/boot-times.py reads both). Null: not written.
+    private static volatile File timedLog;
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
@@ -35,6 +38,21 @@ final class Kernel {
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
+
+    /**
+     * Appends "[seconds] app: what" to ikernel.log on ikernel's --log-time clock, for the boot
+     * `b` (nothing for an earlier boot, or without --log-time). Any thread.
+     */
+    static void mark(BootStats b, long at, String what) {
+        File log = timedLog;
+        if (log == null || b != stats) return;
+        long ms = Math.max(0, at - b.start);
+        String line = String.format(java.util.Locale.ROOT, "[%d.%03d] app: %s\n", ms / 1000, ms % 1000, what);
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(log, true)) {
+            out.write(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (java.io.IOException ignored) {
+        }
+    }
 
     private Kernel() { }
 
@@ -158,6 +176,12 @@ final class Kernel {
             // launchd 23 s into a boot at 31 live processes.
             cmd.add(String.valueOf(dev.idroid.panel.compat.HostCapabilities.CONSTRAINED_MAX_PROCS));
         }
+        boolean timed = Setup.phantom(c) == Setup.Phantom.CONSTRAINED && !extra.contains("--log-time");
+        if (timed) {
+            // Seconds since this boot began on every line, the app's stages too.
+            cmd.add("--log-time");
+            cmd.add(String.valueOf(boot.start));
+        }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
@@ -172,6 +196,7 @@ final class Kernel {
             prev.delete();
             logFile.renameTo(prev);
         }
+        timedLog = timed ? logFile : null;
         try {
             process = new ProcessBuilder(cmd)
                     .directory(home)
@@ -180,6 +205,11 @@ final class Kernel {
                     .start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
+                // How long the app ran before this boot began (setup, fwprep's jobs): the person
+                // counts from the tap on the app's icon.
+                mark(boot, boot.launched, String.format(java.util.Locale.ROOT,
+                        "ikernel started (boot began %.1f s after the app process)",
+                        (boot.start - android.os.Process.getStartElapsedRealtime()) / 1000.0));
                 boot.child = process;
                 boot.gpu = requestsGpu;
                 boot.serviceGpu = gpu.contains("--gpu-only");

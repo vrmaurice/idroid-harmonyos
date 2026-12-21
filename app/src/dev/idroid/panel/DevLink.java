@@ -269,6 +269,17 @@ final class DevLink {
         }
     }
 
+    /** "X Y", each 0..1 of iOS's screen: one tap there. */
+    private static void tap(MainActivity a, String xy) {
+        String[] p = xy.split("\\s+");
+        if (p.length != 2) return;
+        try {
+            float x = Float.parseFloat(p[0]), y = Float.parseFloat(p[1]);
+            a.runOnUiThread(() -> a.tapPanel(x, y));
+        } catch (NumberFormatException ignored) {
+        }
+    }
+
     /**
      * The link's loop, for as long as `a` lives: the APK check once, then the commands and
      * the log's tail. Does nothing while no address is set (it looks again every 5 s).
@@ -292,6 +303,7 @@ final class DevLink {
                     else if (cmd.startsWith("drill ")) LogShare.swapDrill(cmd.substring(6).trim());
                     else if (cmd.startsWith("swap ")) LogShare.signalNamed(cmd.substring(5).trim(), 60);
                     else if (cmd.equals("home") && a instanceof MainActivity) a.runOnUiThread(((MainActivity) a)::pressHome);
+                    else if (cmd.startsWith("tap ") && a instanceof MainActivity) tap((MainActivity) a, cmd.substring(4).trim());
                     else if (cmd.startsWith("budget ")) tuneBudget(a, cmd.substring(7).trim());
                     else if (cmd.startsWith("restart ")) LogShare.signalNamed(cmd.substring(8).trim(), 9);
                     // kDumpSignal (SIGPWR): the process logs every guest thread's frames.

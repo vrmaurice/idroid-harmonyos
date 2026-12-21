@@ -23,6 +23,9 @@ enum class Log : uint32_t {
 extern uint32_t g_log_mask;
 // --only PROG,PROG: the detailed kinds (trap, enter, vm, path) only in these programs.
 extern char g_log_only[256];
+// --log-time: every log line starts "[seconds]" since this CLOCK_BOOTTIME instant (ns; -1: off).
+// The app passes its boot's start (elapsedRealtime), so its own stage lines share the clock.
+extern int64_t g_log_origin_ns;
 uint32_t g_log_full_mask();
 // Called when a process takes on a program: applies --only.
 void log_program(const char* base);

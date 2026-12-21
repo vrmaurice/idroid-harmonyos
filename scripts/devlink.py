@@ -30,6 +30,11 @@ this end asks of it.
       SIGKILLs the processes whose name contains NAME; launchd starts them again as needed.
   scripts/devlink.py dump NAME
       The processes whose name contains NAME log every thread's frames to ikernel.log.
+  scripts/devlink.py tap X Y
+      One tap on iOS's screen at X, Y (each 0..1); the app notes it in ikernel.log ("app: tap").
+  scripts/devlink.py open NAME [--shot-after S]
+      Home, then a tap on NAME's Home Screen icon (ICONS: the stock first page). With
+      --shot-after, a screenshot S seconds later. scripts/boot-times.py times the opening.
   scripts/devlink.py shot
       The phone's screen, by hdc, to build/devlink/shot.jpeg.
   scripts/devlink.py push [--apk build/apk/idroid.apk]
@@ -271,6 +276,45 @@ def dump(args):
     print("devlink: thread dump of *%s* %s (in the next live log)" % (args.name, "taken" if taken() else "not taken (is the app open?)"))
 
 
+# The stock first Home Screen page (APK 556 on the VDE-AL10): icon centres, 0..1 of the screen,
+# from a 1320x2120 screenshot. Rows at y 740, 987, 1233, 1480 and the dock at 1967; columns at
+# x 320, 546, 772, 998.
+_COLS = [320 / 1320, 546 / 1320, 772 / 1320, 998 / 1320]
+_ROWS = [740 / 2120, 987 / 2120, 1233 / 2120, 1480 / 2120, 1967 / 2120]
+_GRID = [["FaceTime", "Calendar", "Photos", "Camera"],
+         ["Mail", "Notes", "Clock", "Maps"],
+         ["TV", "App Store", "Games", "Health"],
+         ["Wallet", "Settings", None, None],
+         ["Phone", "Safari", "Messages", "Music"]]
+ICONS = {name.lower(): (_COLS[c], _ROWS[r]) for r, row in enumerate(_GRID) for c, name in enumerate(row) if name}
+
+
+def tap(args):
+    ask("tap %.4f %.4f" % (args.x, args.y))
+    print("devlink: tap at %.3f,%.3f %s" % (args.x, args.y, "taken" if taken() else "not taken (is the app open?)"), flush=True)
+
+
+def open_app(args):
+    where = ICONS.get(args.name.lower())
+    if not where:
+        print("devlink: no icon for %s; known: %s" % (args.name, ", ".join(sorted(ICONS))), file=sys.stderr)
+        return 1
+    ask("home")
+    if not taken():
+        print("devlink: Home not taken (is the app open?)", file=sys.stderr)
+        return 1
+    time.sleep(2)  # the Home Screen's animation
+    ask("tap %.4f %.4f" % where)
+    if not taken():
+        print("devlink: tap not taken", file=sys.stderr)
+        return 1
+    print("devlink: tapped %s" % args.name, flush=True)
+    if args.shot_after:
+        time.sleep(args.shot_after)
+        return shot(args)
+    return 0
+
+
 def home(args):
     ask("home")
     end = time.time() + 30
@@ -332,12 +376,18 @@ def main():
     b.add_argument("settings", nargs="+", help="KEY=VALUE ... or reset")
     r = sub.add_parser("restart")
     r.add_argument("name", help="SIGKILL the processes whose name contains this")
+    tp = sub.add_parser("tap")
+    tp.add_argument("x", type=float)
+    tp.add_argument("y", type=float)
+    op = sub.add_parser("open")
+    op.add_argument("name", help="a Home Screen icon's name (ICONS)")
+    op.add_argument("--shot-after", type=float, default=0, help="seconds, then a screenshot")
     dp = sub.add_parser("dump")
     dp.add_argument("name", help="log every thread of the processes whose name contains this")
     u = sub.add_parser("push")
     u.add_argument("--apk", default=os.path.join(ROOT, "build", "apk", "idroid.apk"))
     args = p.parse_args()
-    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill, "swap": swap, "home": home, "budget": budget, "restart": restart, "dump": dump}[args.what](args) or 0
+    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill, "swap": swap, "home": home, "budget": budget, "restart": restart, "dump": dump, "tap": tap, "open": open_app}[args.what](args) or 0
 
 
 if __name__ == "__main__":

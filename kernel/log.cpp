@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include <cstdio>
+#include <ctime>
 #include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
@@ -18,6 +19,7 @@ namespace idroid {
 // are unconditional.
 uint32_t g_log_mask = 0;
 char g_log_only[256];
+int64_t g_log_origin_ns = -1;
 namespace {
 uint32_t g_full = 0;
 }
@@ -68,8 +70,16 @@ bool is_log_file(int fd, const char* path) {
 
 void vlogf(const char* fmt, va_list ap) {
   char buf[4608];
-  int n = vsnprintf(buf, sizeof buf - 1, fmt, ap);
+  int at = 0;
+  if (g_log_origin_ns >= 0) {
+    struct timespec ts;
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    const int64_t ms = (static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec - g_log_origin_ns) / 1000000;
+    at = snprintf(buf, sizeof buf, "[%lld.%03lld] ", static_cast<long long>(ms / 1000), static_cast<long long>(ms % 1000));
+  }
+  int n = vsnprintf(buf + at, sizeof buf - 1 - at, fmt, ap);
   if (n < 0) return;
+  n += at;
   if (n > static_cast<int>(sizeof buf) - 2) n = sizeof buf - 2;
   if (n == 0 || buf[n - 1] != '\n') buf[n++] = '\n';
   ssize_t ignored = write(kLogFd, buf, n);

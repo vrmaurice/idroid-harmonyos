@@ -31,7 +31,10 @@ final class BootStats {
     synchronized void sample(long now, long count) {
         if (now <= since) return;
         if (count > frames) {
-            if (first < 0) first = now;
+            if (first < 0) {
+                first = now;
+                Kernel.mark(this, now, "first frame");
+            }
             last = now;
         }
         if (now - since >= 500 && count >= frames) {
@@ -48,10 +51,16 @@ final class BootStats {
     }
 
     synchronized void connection(long now) {
-        if (connected < 0) connected = now;
+        if (connected < 0) {
+            connected = now;
+            Kernel.mark(this, now, "panel connected");
+        }
     }
 
     synchronized void home(long now) {
-        if (ready < 0) ready = now;
+        if (ready < 0) {
+            ready = now;
+            Kernel.mark(this, now, "home screen ready");
+        }
     }
 }
