@@ -28,6 +28,8 @@ this end asks of it.
       effect from the live log. "reset": the defaults.
   scripts/devlink.py restart NAME
       SIGKILLs the processes whose name contains NAME; launchd starts them again as needed.
+  scripts/devlink.py dump NAME
+      The processes whose name contains NAME log every thread's frames to ikernel.log.
   scripts/devlink.py shot
       The phone's screen, by hdc, to build/devlink/shot.jpeg.
   scripts/devlink.py push [--apk build/apk/idroid.apk]
@@ -264,6 +266,11 @@ def restart(args):
     print("devlink: restart of *%s* %s" % (args.name, "taken" if taken() else "not taken (is the app open?)"))
 
 
+def dump(args):
+    ask("dump " + args.name)
+    print("devlink: thread dump of *%s* %s (in the next live log)" % (args.name, "taken" if taken() else "not taken (is the app open?)"))
+
+
 def home(args):
     ask("home")
     end = time.time() + 30
@@ -325,10 +332,12 @@ def main():
     b.add_argument("settings", nargs="+", help="KEY=VALUE ... or reset")
     r = sub.add_parser("restart")
     r.add_argument("name", help="SIGKILL the processes whose name contains this")
+    dp = sub.add_parser("dump")
+    dp.add_argument("name", help="log every thread of the processes whose name contains this")
     u = sub.add_parser("push")
     u.add_argument("--apk", default=os.path.join(ROOT, "build", "apk", "idroid.apk"))
     args = p.parse_args()
-    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill, "swap": swap, "home": home, "budget": budget, "restart": restart}[args.what](args) or 0
+    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill, "swap": swap, "home": home, "budget": budget, "restart": restart, "dump": dump}[args.what](args) or 0
 
 
 if __name__ == "__main__":

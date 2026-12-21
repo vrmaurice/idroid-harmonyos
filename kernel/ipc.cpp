@@ -210,6 +210,13 @@ struct Ipc {
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   int32_t vip_pids[12];  // set by the process budget (proc.cpp: boot_path_pids)
   int32_t nvip;
+  // The job whose service port each port is, as launchd passed it at a spawn (logs only: names
+  // the service a client waits on while launchd still holds its port). A ring, newest wins.
+  struct JobPort {
+    uint32_t id;
+    char label[60];
+  } job_ports[1024];
+  uint32_t job_ports_next;
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
 };
@@ -2924,6 +2931,31 @@ int queued_at(const uint32_t* names, int n, int64_t* oldest_ns, const int32_t* s
   return total;
 }
 
+void note_job_ports(const uint32_t* names, int n, const char* label) {
+  if (!g || !label) return;
+  IpcHold h;
+  for (int i = 0; i < n; ++i) {
+    Entry* e = entry(names[i]);
+    if (!e || !e->recv || !e->port || e->port >= kMaxPorts) continue;
+    Ipc::JobPort* slot = nullptr;
+    for (Ipc::JobPort& j : g->job_ports)
+      if (j.id == e->port) {
+        slot = &j;
+        break;
+      }
+    if (!slot) slot = &g->job_ports[g->job_ports_next++ % 1024];
+    slot->id = e->port;
+    snprintf(slot->label, sizeof slot->label, "%s", label);
+  }
+}
+
+// Under the ipc lock.
+static const char* job_of_port(uint32_t id) {
+  for (const Ipc::JobPort& j : g->job_ports)
+    if (j.id == id && j.label[0]) return j.label;
+  return nullptr;
+}
+
 int waiting_for(int32_t pid, int64_t since_ns, int64_t* oldest_ns, const int32_t* senders, int nsenders,
                 int* from_senders) {
   if (oldest_ns) *oldest_ns = 0;
@@ -2974,7 +3006,7 @@ int describe_unread_from(int32_t pid, char* out, size_t cap, int32_t* rpids, int
     ++n;
     const int32_t rpid =
         p.recv_task >= 0 && p.recv_task < static_cast<int32_t>(kMaxTasks) ? g->tasks[p.recv_task].pid : -1;
-    if (rpids && nrpids && rpid > 1 && rpid != pid && !g->tasks[p.recv_task].swapped.load()) {
+    if (rpids && nrpids && rpid >= 1 && rpid != pid && !g->tasks[p.recv_task].swapped.load()) {
       bool seen = false;
       for (int i = 0; i < *nrpids; ++i) seen = seen || rpids[i] == rpid;
       if (!seen && *nrpids < rcap) rpids[(*nrpids)++] = rpid;
@@ -3000,9 +3032,11 @@ int describe_unread_from(int32_t pid, char* out, size_t cap, int32_t* rpids, int
           }
       }
     }
-    const int w = snprintf(out + pos, cap - pos, "%sport %u -> pid %d%s%s: %d msg, oldest %lld ms", pos ? "; " : "",
-                           id, rpid, p.recv_task >= 0 && g->tasks[p.recv_task].swapped.load() ? " (swapped)" : "",
-                           via, mine, oldest ? static_cast<long long>((now - oldest) / 1000000) : -1LL);
+    const char* job = job_of_port(id);
+    const int w = snprintf(out + pos, cap - pos, "%sport %u%s%s%s -> pid %d%s%s: %d msg, oldest %lld ms", pos ? "; " : "",
+                           id, job ? " [" : "", job ? job : "", job ? "]" : "", rpid,
+                           p.recv_task >= 0 && g->tasks[p.recv_task].swapped.load() ? " (swapped)" : "", via, mine,
+                           oldest ? static_cast<long long>((now - oldest) / 1000000) : -1LL);
     if (w <= 0 || pos + static_cast<size_t>(w) >= cap) break;
     pos += static_cast<size_t>(w);
   }

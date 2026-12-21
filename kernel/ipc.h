@@ -44,7 +44,7 @@ bool task_take_wanted(int t);
 void set_vip_pids(const int32_t* pids, int n);
 // Ports holding messages that `pid` sent and nobody has received yet, with who should: what a
 // process that is not getting on waits for. Returns how many ports.
-// `rpids` (room for `rcap`): the distinct receivers among them, launchd and nobody left out.
+// `rpids` (room for `rcap`): the distinct receivers among them (launchd too), nobody left out.
 int describe_unread_from(int32_t pid, char* out, size_t cap, int32_t* rpids = nullptr, int* nrpids = nullptr,
                          int rcap = 0);
 int64_t vip_in_ns(int32_t pid);
@@ -179,6 +179,9 @@ const LastSend& last_send();
 // `from_senders`: of those, how many one of the guest pids `senders` sent.
 int queued_at(const uint32_t* names, int n, int64_t* oldest_ns, const int32_t* senders = nullptr,
               int nsenders = 0, int* from_senders = nullptr);
+// Remembers `label` as the job whose service ports the calling task's receive rights `names` are
+// (launchd's watch ports at a spawn), for describe_unread_from.
+void note_job_ports(const uint32_t* names, int n, const char* label);
 // Messages queued since `since_ns` at the receive rights of guest pid `pid`, waiting to be read,
 // and when the oldest message of any age still unread there was queued (0: none).
 int waiting_for(int32_t pid, int64_t since_ns, int64_t* oldest_ns = nullptr, const int32_t* senders = nullptr,

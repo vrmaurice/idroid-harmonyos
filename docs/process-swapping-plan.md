@@ -643,3 +643,29 @@ Settings. The defaults are now pkd, iconservicesagent, containermanagerd(_system
 MobileGestaltHelper, accountsd and tccd. Next: spares that give their slot up when no app has
 used them for a while, and why launchd leaves Calendar's message unread (launchd's own spawn
 waits were under 200 ms then).
+
+### The app in front, SpringBoard's helpers, and the frozen screen (2026-12-18, night)
+
+- At RunningBoard's watchdog the log now names the job behind a service port launchd still holds
+  (launchd's watch ports, recorded at each spawn), and dumps launchd too when it holds the app's
+  messages. Calendar's stuck XPC call was to calaccessd, whose spawn was deferred.
+- `app_first` also covers a service an app being opened has sent its first message to.
+- `app_vip_s` is 40 s (at 120 s the two apps opened before still counted as opening, and nothing
+  was left to shed). Only an app opened before the newest one has been left (at 40 s the app on
+  screen was ended), and for the app's own spawn every running app has. The app in front is never
+  shed or swapped out but for the next app the person opens: swapped out as it was left,
+  SpringBoard froze switching apps.
+- SpringBoard's helper apps (InputUI, WidgetRenderer, PosterBoard, Spotlight, SystemVoiceAssistant,
+  InCallService) are never left apps and leave no app behind (ended, they were started again at
+  once, ten times a round). PosterBoard and InputUI are in `keep`: swapped out, the launch animation
+  froze and apps waited on the keyboard as they started.
+- The screen froze on an app's tap three runs in four. `devlink.py dump SpringBoard` (any process:
+  every thread's frames to ikernel.log) showed SpringBoard's main thread in its launch path, in
+  AppRestrictions, waiting on a synchronous call to installcoordinationd, deferred 47 times and shed
+  twice within seconds of starting. Made `spare` live, the frozen phone came back within 20 s, and
+  Settings, Notes, Clock and Photos then opened on that boot. It is a default spare now.
+
+Calendar, opened fifth, still finds every slot held by something protected (14 core processes,
+9 spares, PosterBoard and InputUI, the app in front, daemons SpringBoard keeps busy), so
+calaccessd never starts. Next: spares that give their slot up when no app has used them for a
+while, or a slot kept free for the service an opening app waits on.

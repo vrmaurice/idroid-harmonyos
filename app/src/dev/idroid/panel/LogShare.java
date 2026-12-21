@@ -119,7 +119,8 @@ final class LogShare {
 
     /**
      * Sends `sig` to the libikernel.so processes whose name contains `only` (every one when it
-     * is null or empty): 62 a swap drill, 60 a real swap out (process swapping, phase 3).
+     * is null or empty): 62 a swap drill, 60 a real swap out (process swapping, phase 3), 30 a
+     * dump of every guest thread's frames to ikernel.log, 9 an end (launchd starts it again).
      */
     static int signalNamed(String only, int sig) {
         int n = 0;

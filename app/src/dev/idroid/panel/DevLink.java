@@ -294,6 +294,8 @@ final class DevLink {
                     else if (cmd.equals("home") && a instanceof MainActivity) a.runOnUiThread(((MainActivity) a)::pressHome);
                     else if (cmd.startsWith("budget ")) tuneBudget(a, cmd.substring(7).trim());
                     else if (cmd.startsWith("restart ")) LogShare.signalNamed(cmd.substring(8).trim(), 9);
+                    // kDumpSignal (SIGPWR): the process logs every guest thread's frames.
+                    else if (cmd.startsWith("dump ")) LogShare.signalNamed(cmd.substring(5).trim(), 30);
                     long now = android.os.SystemClock.uptimeMillis();
                     if (now - lastLive >= 20_000) {
                         lastLive = now;
