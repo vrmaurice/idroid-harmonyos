@@ -119,47 +119,9 @@ available.
 
 ## Roadmap
 
-Ordered by what stands between the current state and a phone that is usable. Items marked
-*idea* have not been investigated yet.
-
-### Now: make apps open reliably
-
-- [ ] Make an app's whole launch set fit. Today it queues behind ~20 churning services and
-      daemons waiting to be swapped back in; budget priorities alone did not fix it (five apps
-      in a row: one opened, 8 watchdogs, 333 kills, 151 swaps).
-- [ ] Cut down the churn: services that `launchd` restarts after the budget kills them, and
-      boot-time daemons that are killed during their grace period.
-- [ ] Wake triggers that are still missing: `task_for_pid` and memory access to a swapped task.
-- [ ] Diagnose the Notes crash (guest `SIGSEGV`) and the one-off `chronod` host `SIGSEGV` in
-      `kevent::workloop_collect` after a swap attempt.
-- [ ] Find out why a tap on an icon sometimes starts no app process (touch path, not swapping).
-
-### Next: stability and testing
-
-- [ ] Process swapping phase 5: guest and ABI tests for restartable calls, swap-in-a-loop tests,
-      emulator runs with a forced low cap (`--max-procs 20`), multi-hour soak on the phone.
-- [ ] Swap more kinds of process (anything holding a GPU context, fileport, POSIX lock, armed
-      interval timer or host link stays resident today).
-- [ ] First-boot data migration (49 system apps) on the phone: measure and shorten it.
-- [ ] Check the **Share logs** and setup flows on a clean install, and write the HarmonyOS
-      user guide.
-
-### Later: close the gap with upstream
-
-- [ ] **GPU.** Maleoon 920 lacks `shaderInt64`. *Idea:* see whether `metal2vulkan` can avoid
-      `PhysicalStorageBuffer64` addressing on such drivers; otherwise stay on CPU rendering and
-      make it faster.
-- [ ] Other HarmonyOS devices and chips (*idea*: probe results from more phones through
-      `ikernel --probe-host`).
-- [ ] Camera, location, clipboard and IPA-install bridges on HarmonyOS (upstream's Android
-      bridges have not been tried here).
-- [ ] Rebase on upstream `main`. This fork branched from upstream at `73f1507` and upstream is
-      several hundred commits ahead; the compatibility layer is gated by capability flags to
-      keep that merge small.
-- [ ] Upstream what is generic: the `fork()` deadlock fixes, the capability probe, and the
-      seccomp-free trapping are not HarmonyOS-specific.
-- [ ] Give the fork its own app name, package name and icon before publishing a build
-      ([TRADEMARKS.md](TRADEMARKS.md)).
+The working checklist is [docs/harmonyos-roadmap.md](docs/harmonyos-roadmap.md). It holds the goals that make the
+port done (apps run reliably, better performance, faster boot), a milestone for each with what is known and what is
+left, and the GPU work, gated on a shader check.
 
 ## Building
 
@@ -186,6 +148,7 @@ On this host the app starts `ikernel` with `--max-procs 27` and `fwprep job
 | Document | Contents |
 | --- | --- |
 | [docs/harmonyos-droitong.md](docs/harmonyos-droitong.md) | The HarmonyOS port: probe results, compatibility matrix, every change by file |
+| [docs/harmonyos-roadmap.md](docs/harmonyos-roadmap.md) | Goals, milestones and the working checklist |
 | [docs/harmonyos-progress-log.md](docs/harmonyos-progress-log.md) | Chronological device test log, root causes and fixes |
 | [docs/process-swapping-plan.md](docs/process-swapping-plan.md) | Process swapping: design, phases and results from the phone |
 | [docs/harmonyos-build-guide.md](docs/harmonyos-build-guide.md) | Fast offline builds |
