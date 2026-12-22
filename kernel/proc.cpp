@@ -498,9 +498,11 @@ bool spawn_in_list(const char* list, const char* path, const char* label) {
          (dot && in_name_list(list, dot + 1));
 }
 
-// Until the person opens the first app. What holds the screen up (ipc::blocking_at) counts only
-// this long: afterwards an app being opened needs the slots more than SpringBoard's services do (with
-// them kept, Notes got none on the phone and did not open).
+// Until the person opens the first app. The `boot` list, and the slots kept for a time only, end with
+// it. What holds the screen up (ipc::blocking_at) counts afterwards too: SpringBoard's main thread
+// waited 30 s for manageddeviced (AppRestrictions -> InstallCoordination), which was put off every
+// 10 s, and the tap on Notes in the meantime was not even seen. But the app being opened takes the
+// slot of a service like that all the same (with them kept from it, Notes got none and did not open).
 bool booting() { return g->first_app_ns.load(std::memory_order_relaxed) == 0; }
 
 bool is_boot_service(const char* path, const char* label) {
@@ -1424,8 +1426,9 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
              ipc::vip_out_ns(v.pid) == 0;
     };
     for (int i = 0; i < n; ++i) {
-      if (booting() && (ipc::serves_blocking(victims[i].pid) || owes_answer(victims[i]) ||
-                        (now < victims[i].boot_keep_ns && (!t_blocking || victims[i].boot_service)))) {
+      if ((!t_own_app_spawn && ipc::serves_blocking(victims[i].pid)) ||
+          (booting() && (owes_answer(victims[i]) ||
+                         (now < victims[i].boot_keep_ns && (!t_blocking || victims[i].boot_service))))) {
         note(why_waited, victims[i].path);
         continue;
       }
@@ -2251,7 +2254,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         int nsys = 0;
         const int nvip = nwatch ? boot_path_pids(vip, 12, &nsys) : 0;
         if (nwatch) demand = ipc::queued_at(watch, nwatch, &demand_since, vip, nvip, &boot_demand);
-        if (demand > 0 && booting()) blocking_pid = ipc::blocking_at(watch, nwatch);
+        if (demand > 0) blocking_pid = ipc::blocking_at(watch, nwatch);
         // Until the first app opens, a service known to stop SpringBoard's main thread (the tuning's
         // `boot`) is started for anyone's message as for that one.
         boot_service = is_boot_service(gpath, argv && argv[0] ? argv[1] : nullptr);
@@ -3203,7 +3206,7 @@ bool take_restore_place(int32_t keep_pid) {
   const bool for_vip = vip_in > 0 && steady_now_ns() - vip_in < 30000000000LL;
   // Or by one of the services those wait for (chronod asked PowerLog's, swapped out a second before,
   // and SpringBoard waited for chronod: 60 s without a place): as its start would, it takes one.
-  const bool blocking = booting() && ipc::serves_blocking(keep_pid);
+  const bool blocking = ipc::serves_blocking(keep_pid);
   if (blocking) logf("ikernel: proc-budget: pid %d is wanted back, holding the screen up", keep_pid);
   else if (for_vip) logf("ikernel: proc-budget: pid %d is wanted back by a process the person waits on", keep_pid);
   t_app_spawn = t_boot_starved = t_blocking = blocking;
