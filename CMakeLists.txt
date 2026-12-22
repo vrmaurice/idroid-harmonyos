@@ -22,6 +22,7 @@ add_executable(ikernel
   kernel/path.cpp
   kernel/identity.cpp
   kernel/signals.cpp
+  kernel/signed_pc.cpp
   kernel/swap_census.cpp
   kernel/swap_record.cpp
     kernel/swap_out.cpp

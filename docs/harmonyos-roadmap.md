@@ -166,10 +166,20 @@ To do:
       boots looked at (572 to 576), with 11 to 21 messages waiting, the oldest since the boot. It waits in NanoRegistry, as tccd and Clock
       do (dumps). fwprep's constrained list removes nanoregistryd, though launchd.go says tccd never answers without it
       (issue #43). Try leaving nanoregistryd on; it costs a slot. Alarms and timers are not tested.
-- [ ] A boot can hang for good 2 s in, with launchd alone (576, one boot; one in 179 saved logs). launchd spins, mostly in the
-      host's kernel, at pc 0x2d000001d3899458, a branch to a signed pointer that every other boot recovers from.
-      Guess: the signature's bits 48-55 are zero, so with the top byte ignored the address is valid, and HongMeng
-      retries the fault without a SIGSEGV. It is older than this change: launchd had not read its jobs yet.
+- [x] A boot could hang for good 2 s in, with launchd alone (576, one boot of about 180). Confirmed on the phone: a branch
+      to a pointer whose signature has bits 48-54 clear (7 bits, 1 in 128) faults, and HongMeng looks the address up without
+      its top byte, finds it mapped, counts a minor fault and retries it for good, with no SIGSEGV (`ikernel --probe-host`,
+      `branch_tag_top_byte`: 37,259 faults in 300 ms; any bit of 48-54 set: SIGSEGV as usual). The emulator's CPU ignores the
+      top byte, so the branch just runs there. Guest processes are forks with the same keys, so a pointer has one signature
+      a boot (45 of 45 boots in the logs): in a bad boot every process that takes the branch would stop, not only launchd.
+      Fix (`kernel/signed_pc.cpp`): a thread in launchd's process looks once a second at each guest process's CPU clock, counts
+      the faults of a busy one, and signals its running threads if they fault without end. The handler resumes the thread
+      and puts the branch's authenticated form back, in launchd's process for all it starts later.
+      Forced with `--test-signed-pc 1d3899458` (keys picked for that signature): launchd is resumed within a second,
+      1 rescue in the whole boot, Home Screen reached. Cost: 0.24 s of CPU in a boot of 113 s.
+- [ ] launchd takes 512 to 8192 of the ordinary signed-pointer faults a boot (a signal each), as its branch sites are never
+      rewritten. `vm::write_code(..., keep=true)` now lets it rewrite them without making every spawn map the cache again.
+      Not tried for the healthy case.
 - [ ] A service whose message is marked only after launchd was put off waits for the next try: 6 to 18 times a boot, 10 s
       each (wifid, audiomxd, iconservicesagent, linkd, assistantd; logs of 572 to 575). Perhaps a shorter ThrottleInterval
       for those few.
@@ -305,6 +315,9 @@ Done when Goal 2 holds.
   and 74 s.
 - 2026-12-22: APKs 573 (the code before 572) and 574 (572 again) compared: Notes was as unreliable before. 574 is on the
   phone.
+- 2026-12-22: APK 582 on the phone: the rare hang at launchd explained and recovered from (Milestone 1). Forced boots of
+  580 and 581 recover (Home Screen at 20 to 66 s); normal boots of 580, 581 and 582 reach it at 34, 58 and 64 s, and open
+  Notes (Settings seen in two of the three). 582 has the change of 579 too. The full scripts/test-host.sh was not run.
 - 2026-12-22: APKs 577 to 579 on the phone: PosterBoard gets its slot again (a regression of 572); Settings, Notes, Clock and
   Photos opened in 26 of 28 launches.
 - 2026-12-22: APK 576 on the phone: Notes opens as the second app in 7 of 7 boots; PerfPowerServices left out.

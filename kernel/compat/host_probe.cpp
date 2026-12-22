@@ -46,6 +46,7 @@
 #include <string>
 #include <vector>
 
+#include "signed_pc.h"
 #include "vm.h"
 
 namespace idroid::compat {
@@ -491,6 +492,17 @@ void print_isa_section() {
     uint64_t out = 0;
     asm volatile(".arch armv8.3-a\n ldraa %0, [%1]" : "=r"(out) : "r"(p) : "memory");
     replyf(fd, "ok (val=%#llx)", static_cast<unsigned long long>(out));
+  });
+  // A branch to a signed pointer: with bits 48-54 clear, does its fault arrive (signed_pc.h)?
+  run_isolated("branch_tag_top_byte", [](int fd) {
+    char line[200];
+    signed_pc::try_branch(0x2dull << 56, line, sizeof line);
+    replyf(fd, "%s", line);
+  });
+  run_isolated("branch_tag_bits_48_up", [](int fd) {
+    char line[200];
+    signed_pc::try_branch(0x771bull << 48, line, sizeof line);
+    replyf(fd, "%s", line);
   });
   run_isolated("insn_pacga", [](int fd) {
     uint64_t a = 0x0123456789abcdefull, b = 0xfedcba9876543210ull, out = 0;

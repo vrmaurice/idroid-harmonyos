@@ -97,6 +97,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--system-env K=V` | Add an environment variable to every program, whatever `--only` names (the app passes the GPU's settings this way, so tracing a few programs leaves rendering alone) |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
+| `--test-signed-pc ADDR[:S]` | For tests of `kernel/signed_pc.h`: picks pointer keys until the signature of guest address ADDR (key A, modifier 0) is one whose fault HarmonyOS's kernel never delivers, logs what branches to tagged pointers do on this host, and starts the watch that recovers from it S seconds late |
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
 | `--panel-port N` | TCP port for the panel link (`0` disables it) |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |

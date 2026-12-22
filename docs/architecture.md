@@ -327,6 +327,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | --- | --- |
 | `kernel/` | `ikernel` (C++20, static, Android arm64) |
 | `kernel/entry.S`, `signals.cpp` | entering guest code; the signal path (`x18` and `TPIDR_EL0` switching) |
+| `signed_pc.cpp` | recovers threads that HarmonyOS's kernel leaves spinning on a branch to a signed pointer (a watch in launchd's process) |
 | `kernel/loader.cpp`, `commpage.cpp` | shared cache, `dyld`, executable, initial stack, commpages |
 | `kernel/code_sites.cpp` | where the shared cache's code is rewritten, kept from one boot to the next on hosts without seccomp traps |
 | `kernel/trap.cpp`, `bsd*.cpp`, `mach.cpp` | trap dispatch; BSD calls, `sysctl`, `proc_info`; Mach traps |

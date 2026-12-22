@@ -31,6 +31,7 @@
 #include "log.h"
 #include "path.h"
 #include "signals.h"
+#include "signed_pc.h"
 #include "threads.h"
 #include "ipc.h"
 #include "iokit.h"
@@ -110,6 +111,8 @@ int main(int argc, char** argv) {
   const char* wifi_socket = nullptr;
   int first_pid = -1;
   int max_procs = 0;
+  uint64_t test_signed_pc = 0;
+  int test_watch_delay = 0;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -124,6 +127,11 @@ int main(int argc, char** argv) {
              proc::g_nguest_env < 16) {
       proc::g_guest_env_all[proc::g_nguest_env] = argv[i][2] == 's';
       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];
+    }
+    else if (!strcmp(argv[i], "--test-signed-pc") && i + 1 < argc) {
+      char* end;
+      test_signed_pc = strtoull(argv[++i], &end, 16);
+      if (*end == ':') test_watch_delay = atoi(end + 1);
     }
     else if (!strcmp(argv[i], "--probe-after") && i + 1 < argc) g_probe_after = static_cast<uint32_t>(atoi(argv[++i]));
     else if (!strcmp(argv[i], "--poke") && i + 1 < argc) {
@@ -198,6 +206,7 @@ int main(int argc, char** argv) {
   bool have_limits = fileport::raise_open_files(was, files);
   log_init();
   boot_stage("arguments read");
+  if (test_signed_pc && signed_pc::pick_keys(test_signed_pc, argv)) signed_pc::log_branches();
   compat::init_caps();
   (void)commpage::ncpu();  // cache host CPU count before any threads/forks exist
   if (!have_limits) logf("ikernel: cannot read open-file limit");
@@ -263,6 +272,7 @@ int main(int argc, char** argv) {
   proc::init_first(first_pid);
   if (max_procs > 0) proc::set_max_procs(max_procs);
   fileport::init();
+  signed_pc::init();
   swapin::init();
   memobj::init();
   iosurface::init();
@@ -275,6 +285,7 @@ int main(int argc, char** argv) {
   vm::reserve_all();
   install_signal_handlers();
   install_seccomp();
+  if (compat::caps().has_fpac_trap) signed_pc::start_watch(test_watch_delay);
   boot_stage("address space and traps");
   char* gargv[64];
   int gargc = 0;

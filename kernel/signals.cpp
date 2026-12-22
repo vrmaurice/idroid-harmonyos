@@ -45,6 +45,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "signed_pc.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -1959,6 +1960,9 @@ namespace {
 // same site fails and is resumed as before. This process's copy of the page only; never in
 // corecrypto, nor in launchd's process (a cache it wrote makes every spawn from it map the
 // cache again).
+// A branch the host kept retrying instead of delivering its fault (signed_pc.h) gets its form
+// back at once, as each later one through it would stop its thread again. In launchd's process
+// too, as code the programs it starts keep: their keys are the same, and so is the pointer.
 std::atomic<uint64_t> g_fpac_strips{0};
 std::atomic<uint32_t> g_fpac_rewrites{0};
 struct FpacSite {
@@ -2042,7 +2046,7 @@ uint32_t authenticated_form(uint32_t plain, const mcontext_t& m, uint64_t target
   return 0;
 }
 
-void fpac_recovered(const mcontext_t& m, uint64_t target, uint64_t raw_pc) {
+void fpac_recovered(const mcontext_t& m, uint64_t target, uint64_t raw_pc, bool stuck) {
   const uint64_t count = g_fpac_strips.fetch_add(1, std::memory_order_relaxed) + 1;
   const uint64_t lr = m.regs[30];
   // The branch that took the signed pointer still holds it in its register: a BLR at lr - 4,
@@ -2103,14 +2107,16 @@ void fpac_recovered(const mcontext_t& m, uint64_t target, uint64_t raw_pc) {
       if (!cur && s.site.compare_exchange_strong(cur, site)) { slot = &s; break; }
       if (cur == site) { slot = &s; break; }
     }
-    if (slot && slot->n.fetch_add(1, std::memory_order_relaxed) + 1 == kFpacRewriteAfter) {
+    const bool often = slot && slot->n.fetch_add(1, std::memory_order_relaxed) + 1 == kFpacRewriteAfter;
+    if (often || stuck) {
       const uint32_t plain = code_word(site);
       const uint32_t form = authenticated_form(plain, m, target, raw_pc);
-      if (proc::self_pid() == 1) {
+      const bool launchd = proc::self_pid() == 1;
+      if (launchd && !stuck) {
         what = ", kept (launchd)";
       } else if (!form) {
         what = ", kept (no key and modifier give the pointer)";
-      } else if (vm::write_code(site, &form, sizeof form)) {
+      } else if (vm::write_code(site, &form, sizeof form, launchd)) {
         g_fpac_rewrites.fetch_add(1, std::memory_order_relaxed);
         what = ", authenticated form put back";
       } else {
@@ -2135,11 +2141,25 @@ void fpac_recovered(const mcontext_t& m, uint64_t target, uint64_t raw_pc) {
          proc::self_pid(), call, (unsigned long long)(lr - 4), (unsigned long long)entry, br,
          (unsigned long long)at_br, (br >> 5) & 31, (unsigned long long)m.regs[(br >> 5) & 31]);
   }
-  if (*what || (count & (count - 1)) == 0)
+  if (*what || stuck || (count & (count - 1)) == 0)
     logf("ikernel: fpac: pid %d (%s): %llu branches to signed pointers recovered, %u sites fixed (pc %#llx lr %#llx "
-         "site %#llx [%08x %08x])%s",
+         "site %#llx [%08x %08x])%s%s",
          proc::self_pid(), g_exe_path, (unsigned long long)count, g_fpac_rewrites.load(), (unsigned long long)raw_pc,
-         (unsigned long long)lr, (unsigned long long)site, code_word(site - 4), code_word(site), what);
+         (unsigned long long)lr, (unsigned long long)site, code_word(site - 4), code_word(site),
+         stuck ? ", the host was retrying the fault" : "", what);
+}
+
+// A thread at a branch to a signed pointer (its fetch faulted, or the host keeps retrying it:
+// `stuck`): resumes it at the address without the signature. False where it is no such thing.
+bool resume_signed_pc(ucontext_t* uc, bool stuck) {
+  const uint64_t pc = uc->uc_mcontext.pc;
+  const uint64_t stripped_pc = pc & signed_pc::kAddress;
+  if (stripped_pc == pc || (stripped_pc & 3) != 0 || !vm::in_guest(uc->uc_mcontext.sp) || !code_word(stripped_pc))
+    return false;
+  uc->uc_mcontext.pc = stripped_pc;
+  if (stuck) signed_pc::rescued();
+  fpac_recovered(uc->uc_mcontext, stripped_pc, pc, stuck);
+  return true;
 }
 
 }  // namespace
@@ -2156,6 +2176,10 @@ void fpac_after_exec() {
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
   uint64_t pc = uc->uc_mcontext.pc;
+  // Any signal but the fault itself, to a thread whose fault the host never delivers
+  // (signed_pc.h; the watch there sends kSuspendSignal for this).
+  if (sig != SIGSEGV && signed_pc::only_top_byte(pc) && compat::caps().has_fpac_trap && resume_signed_pc(uc, true))
+    pc = uc->uc_mcontext.pc;
   if (sig == kDumpSignal) {
     dump_guest_threads(si, uc);
     return;
@@ -2235,26 +2259,11 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   // bits 54:53 (or carrying an unstripped PAC tag in bits 63:39) and jumping there,
   // raising an instruction-fetch SIGSEGV at a non-canonical PC while SP stays in guest
   // memory. Strip the PAC/error bits and resume at the canonical guest instruction.
-  if (sig == SIGSEGV && compat::caps().has_fpac_trap && !vm::in_guest(pc) &&
-      vm::in_guest(uc->uc_mcontext.sp)) {
+  if (sig == SIGSEGV && compat::caps().has_fpac_trap && !vm::in_guest(pc)) {
     const uint64_t fault_addr = reinterpret_cast<uint64_t>(si->si_addr);
-    const uint64_t stripped_pc = pc & 0x0000007FFFFFFFFFull;
     const bool same_fetch =
         ((fault_addr ^ pc) & 0x00FFFFFFFFFFFFFFull) == 0;  // ignore TBI top byte (63:56)
-    if (same_fetch && (pc & ~0x0000007FFFFFFFFFull) != 0 && (stripped_pc & 3) == 0 &&
-        vm::range_in_guest(stripped_pc, 4)) {
-      uint32_t probe_insn = 0;
-      iovec local{&probe_insn, sizeof probe_insn};
-      iovec remote{reinterpret_cast<void*>(stripped_pc), sizeof probe_insn};
-      const int saved_errno = errno;
-      const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-      errno = saved_errno;
-      if (got == sizeof probe_insn) {
-        uc->uc_mcontext.pc = stripped_pc;
-        fpac_recovered(uc->uc_mcontext, stripped_pc, pc);
-        return;
-      }
-    }
+    if (same_fetch && resume_signed_pc(uc, false)) return;
   }
   if (!vm::in_guest(pc)) {
     // A fault in the kernel itself: report and die with the default action.

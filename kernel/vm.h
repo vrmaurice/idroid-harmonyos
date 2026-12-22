@@ -90,7 +90,9 @@ int deallocate(uint64_t addr, uint64_t size);
 // In place where the host lets a mapping be writable and executable at once; else the
 // pages become memory of the process's own with the same bytes, put there in one step
 // (other threads may be running in them). False if neither can be done.
-bool write_code(uint64_t addr, const void* bytes, size_t n);
+// `keep`: the shared cache's code is to stay written in the programs this process starts, which
+// then need not map it again (ro_cache_dirty stays as it is).
+bool write_code(uint64_t addr, const void* bytes, size_t n, bool keep = false);
 
 // Makes the private anonymous memory [addr, addr + len) memory that can be mapped a second
 // time (share_at): its bytes go into a memory file, which takes their place at the same
