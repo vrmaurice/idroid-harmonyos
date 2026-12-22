@@ -91,14 +91,52 @@ To do:
       then the logo stands until the Home Screen. (Before APK 558 `home-ready` never came and the animation stayed for its
       120 s limit, which explains the logo "at 2:30".) Decide what should end the animation: the logo's first frame, or
       the Home Screen's.
-- [ ] **Next: the wait for the Home Screen.** It varies from 118 to 209 s while everything before it is steady. Daemons
-      on the boot path wait 20 s for a slot before spare programs give way (47 to 74 such escapes a log), and some wait
-      over 2 minutes (mobiletimerd 169 s, siriactionsd 130 s). In all four boots the Home Screen is drawn within 1 s
-      of the Spotlight helper's first run: find what that start waits on.
+- [x] The wait for the Home Screen (APK 572, 2026-12-22). SpringBoard's main thread asks one service after another and
+      draws nothing until each has answered. Each got a slot, was killed 2 to 20 s later for the next one, before it had
+      answered, and started again for the same message. Now, until the first app is opened, the budget knows which
+      messages hold the screen up (`ipc::blocking_at`, `serves_blocking`), and a service started for one keeps its slot
+      until it has answered, 60 s at most. After the first app, the slot rules are as before.
+
+      | Stage | 561 (3 boots) | 572 (3 boots) |
+      | --- | --- | --- |
+      | `home-ready` signal | 71.0, 92.7, 76.8 s | 49.6, 28.8, 52.5 s |
+      | **Home Screen drawn** | **123.9, 208.6, 170.6 s** | **74.5, 59.8, 73.8 s** |
+      | sheds before the Home Screen | 61, 65, 65 | 37, 35, 39 |
+
+      The first boot after the install, with its scan: 73.1 s (561: 118.2 s). What it took, from the builds between:
+  - The mark is set when the main thread goes to sleep on the reply, not by the send: XPC sends and waits in two calls,
+    and the request may wait inside the unread message that opens the connection.
+  - A service that has been started but has not checked in with launchd, or is swapped out, counts as well.
+  - A spawn put off is tried again only after the job's own throttle (1, 3 or 10 s), so the services known to stop the
+    boot are started at anyone's first message (`boot` in budget.conf).
+  - SpringBoard also waits on a queue for answers that no thread of it sleeps for (installcoordinationd,
+    manageddeviced): those are only known by the `boot` list.
+  - Marking too much is as bad as too little: with every thread of a serving process counted (570), 177 s.
+  - Kept after the boot too (571), the marks took the slots of the apps being opened: Notes did not start.
+- [x] Whether that costs the apps opened afterwards (2026-12-22): 573 is the code before it, 574 is 572 again but tapped
+      as late as 573 (Settings about 230 to 245 s into the boot, Notes 30 s later). Four boots each, the scan boot first.
+
+      | | 573 (before) | 572 | 574 (tapped late) |
+      | --- | --- | --- | --- |
+      | Home Screen drawn | 177.8, 179.5, 177.4, 134.8 s | 73.1, 74.5, 59.8, 73.8 s | 56.5, 85.7, 44.3, 73.1 s |
+      | Settings on screen 25 s after the tap | 4 of 4 | 4 of 4 | 4 of 4 |
+      | Notes usable 25 s after the tap | 1 of 4 | 2 of 4 | 2 of 4 |
+      | Notes a white page then | 1 | 0 | 2 |
+      | Notes' process started after | 0.1, 2.7, 0.2, over 32 s | 27.3, 16.1, over 31, 0.2 s | 19.5, 12.0, 0.1, 1.2 s |
+
+      So Notes was unreliable before, and is no worse on screen. Its process started more than 10 s after the tap in 5 of
+      8 boots with the change and 1 of 4 without: too few to tell whether that is the change. Tapping later did not help.
+- [ ] **Next: Notes as the second app.** Two services are starved in nearly all of these boots, old code and new:
+      usernotificationsd (its oldest message up to 200 s old at the tap; in 573 Notes itself sent it one 4 to 8 s after
+      it started) and com.apple.mobile.installd (up to 250 s). Not shown yet that they are what holds Notes up: take
+      `devlink.py dump` of SpringBoard and Notes while it hangs.
+- [ ] The boot still needs more services than there are slots (about 14 for the 7 that are not taken for good).
+      PowerLog's (PerfPowerServices, PerfPowerTelemetryClientRegistrationService) only gather statistics, and both
+      SpringBoard and chronod wait for them: see whether they can be left out.
 - [ ] Three services on fwprep's constrained disabled list still run: AudioConverterService,
       PerfPowerTelemetryClientRegistrationService and WiFiCloudAssetsXPCService (121 deferred spawns in the 9-minute log
       of APK 557). The list only removes LaunchDaemons, and these look like XPC services inside frameworks.
-- [ ] Profile logo → Home Screen: which daemons SpringBoard waits on, and for how long.
+- [x] Profile logo → Home Screen: which daemons SpringBoard waits on, and for how long (`kDefaultBoot` in `kernel/proc.cpp`).
 - [ ] Disable more daemons the Home Screen and must-work apps don't need (fwprep `launchdConstrainedDisabledLabels`).
       Start with the top churners in the shed counts.
 - [ ] Cut boot churn: don't shed a daemon SpringBoard will ask for within seconds. Try a shorter starvation escape
@@ -168,6 +206,16 @@ To do:
       `kevent::workloop_collect` after a swap attempt.
 - [ ] Find out why a tap on an icon sometimes starts no app process (the touch path, not swapping).
 - [ ] Add the missing wake triggers: `task_for_pid`, and memory access to a swapped-out task.
+- [ ] Later: let several idle daemons take turns in one host process (one slot), only one mapped in at a time. It stays
+      within the 29-process cap.
+  - Why: a swapped-out daemon needs a free slot to come back (85–210 ms swap-in), and may get none, as in the Settings
+    failure above. A daemon sharing a process already has its slot.
+  - The swapping plan's "Not in scope" rules out more than one guest in a host process, because each needs the shared
+    cache's writable data at the same addresses. Taking turns avoids that.
+  - First, time one switch on the phone: freeze, remap about 250 regions, reload ikernel's state. Under 10 ms is a
+    guess, not measured. Check whether HongMeng's `mremap` can move regions aside instead of mapping them again.
+  - To change: ikernel assumes one guest per host process (host pid records, fds, exit tracking, process-local tables).
+  - Limits: only for daemons rarely busy at the same moment; a crash takes down every daemon sharing the process.
 - [ ] Soak and regression tests (swapping phase 5):
   - host tests: 11 of the 24 that `scripts/test-host.sh` builds do not link on this branch, because the files they
     take from `kernel/` now need others (`swap_record.cpp`, `vm.cpp`, `host_caps.cpp`). The script stops at the first.
@@ -211,6 +259,10 @@ Done when Goal 2 holds.
 
 - 2026-12-22: APK 561 on the phone: the scan fix confirmed (launchd at 2.0 s, was 23.1 s), the haptics crash found and
   fixed, the 3-boot baseline recorded (Home Screen at 124, 209 and 171 s).
+- 2026-12-22: APK 572 on the phone: services keep their slot until they have answered SpringBoard; Home Screen at 74, 60
+  and 74 s.
+- 2026-12-22: APKs 573 (the code before 572) and 574 (572 again) compared: Notes was as unreliable before. 574 is on the
+  phone.
 - 2026-12-22: APK 560 built: the shared cache's code is read through once per app update, not at every boot. Includes
   559.
 - 2026-12-22: APK 559 built: startup stage timing in ikernel, and the logo and Home Screen told from iOS's frames. Not
