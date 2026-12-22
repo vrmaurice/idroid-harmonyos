@@ -126,16 +126,36 @@ To do:
 
       So Notes was unreliable before, and is no worse on screen. Its process started more than 10 s after the tap in 5 of
       8 boots with the change and 1 of 4 without: too few to tell whether that is the change. Tapping later did not help.
-- [ ] **Next: Notes as the second app.** Two services are starved in nearly all of these boots, old code and new:
-      usernotificationsd (its oldest message up to 200 s old at the tap; in 573 Notes itself sent it one 4 to 8 s after
-      it started) and com.apple.mobile.installd (up to 250 s). Not shown yet that they are what holds Notes up: take
-      `devlink.py dump` of SpringBoard and Notes while it hangs.
+- [x] Notes as the second app (APK 576, 2026-12-22). Thread dumps while it hung (574, two boots of two) showed two waits,
+      both begun before the tap:
+  - SpringBoard's main thread stood in AppRestrictions -> InstallCoordination -> manageddeviced, which had no slot: put
+    off every 10 s (launchd's own retry), it took 30 s, and the tap was not seen until then. What holds the screen up
+    now counts after the boot too (575); only the app being opened may still take such a service's slot.
+  - runningboardd, which starts the apps, waited 29 and 36 s in PowerLog for PerfPowerServices. That daemon only gathers
+    battery statistics: fwprep leaves it out on capped hosts (576, constrained-v7), and the request fails at once. No
+    client spins without it (CPU per process as before).
+
+      | | 574 | 575 (first fix) | 576 (both) |
+      | --- | --- | --- | --- |
+      | Boots | 6 | 4 | 7, and one that hung (below) |
+      | Notes usable 25 s after the tap | 2 (two of the six with dumps) | 3 | **7** |
+      | Notes' process started after | 0.1 s to never | 0.2, 0.2, 5.6, over 31 s | 0.1 to 0.5 s |
+      | Home Screen drawn, scan boot left out | 44 to 86 s | 46 to 60 s | 16, 28, 29, 41, 64, 85 s |
+- [ ] **Next: Clock and Photos as the third and fourth app.** On screen 25 s after the tap in 2 and 1 of 4 boots of 576 (not
+      compared with older builds). Clock's process starts within 0.2 s; in one hung boot it waited in
+      libsystem_containermanager for a reply, before its first screen.
+- [ ] A boot can hang for good 2 s in, with launchd alone (576, one boot; one in 179 saved logs). launchd spins, mostly in the
+      host's kernel, at pc 0x2d000001d3899458, a branch to a signed pointer that every other boot recovers from.
+      Guess: the signature's bits 48-55 are zero, so with the top byte ignored the address is valid, and HongMeng
+      retries the fault without a SIGSEGV. It is older than this change: launchd had not read its jobs yet.
+- [ ] A service whose message is marked only after launchd was put off waits for the next try: 6 to 18 times a boot, 10 s
+      each (wifid, audiomxd, iconservicesagent, linkd, assistantd; logs of 572 to 575). Perhaps a shorter ThrottleInterval
+      for those few.
 - [ ] The boot still needs more services than there are slots (about 14 for the 7 that are not taken for good).
-      PowerLog's (PerfPowerServices, PerfPowerTelemetryClientRegistrationService) only gather statistics, and both
-      SpringBoard and chronod wait for them: see whether they can be left out.
 - [ ] Three services on fwprep's constrained disabled list still run: AudioConverterService,
       PerfPowerTelemetryClientRegistrationService and WiFiCloudAssetsXPCService (121 deferred spawns in the 9-minute log
-      of APK 557). The list only removes LaunchDaemons, and these look like XPC services inside frameworks.
+      of APK 557). The list only removes LaunchDaemons, and these look like XPC services inside frameworks. Confirmed by
+      `fwprep job` (files/fwprep-job.log): the job cache does not name them at all, nor BookDataStore.
 - [x] Profile logo → Home Screen: which daemons SpringBoard waits on, and for how long (`kDefaultBoot` in `kernel/proc.cpp`).
 - [ ] Disable more daemons the Home Screen and must-work apps don't need (fwprep `launchdConstrainedDisabledLabels`).
       Start with the top churners in the shed counts.
@@ -263,6 +283,7 @@ Done when Goal 2 holds.
   and 74 s.
 - 2026-12-22: APKs 573 (the code before 572) and 574 (572 again) compared: Notes was as unreliable before. 574 is on the
   phone.
+- 2026-12-22: APK 576 on the phone: Notes opens as the second app in 7 of 7 boots; PerfPowerServices left out.
 - 2026-12-22: APK 560 built: the shared cache's code is read through once per app update, not at every boot. Includes
   559.
 - 2026-12-22: APK 559 built: startup stage timing in ikernel, and the logo and Home Screen told from iOS's frames. Not
