@@ -952,8 +952,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             splashFade = 0;
             if (splashStart == 0 && now - downSince >= SPLASH_AFTER_MS) splashStart = now;
         } else if (splashStart != 0) {
-            if (splashFade == 0 && homeShown(now) && now - splashStart >= (long) (BootAnimation.INTRO * 1000))
+            if (splashFade == 0 && homeShown(now) && now - splashStart >= (long) (BootAnimation.INTRO * 1000)) {
                 splashFade = now;
+                if (stats != null) stats.shown(android.os.SystemClock.elapsedRealtime(), ready);
+            }
             if (splashFade != 0 && now - splashFade >= SPLASH_FADE_MS) splashStart = splashFade = 0;
         }
         return shown(now);
@@ -1086,6 +1088,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
+        BootStats boot;
+        synchronized (lock) {
+            boot = stats;
+        }
+        if (boot != null && boot.watchesScreen())
+            boot.screen(android.os.SystemClock.elapsedRealtime(), BootScreen.classify(width, height, pixels));
         if (DisplayLink.onScreen(this)) {
             boolean hadFrame;
             synchronized (lock) {

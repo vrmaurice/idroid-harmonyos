@@ -22,6 +22,15 @@ char g_log_only[256];
 int64_t g_log_origin_ns = -1;
 namespace {
 uint32_t g_full = 0;
+// The first program's process only, on its one thread; forks come after boot_stages_done().
+bool g_stages_done = false;
+int64_t g_stage_ns = 0, g_stage_cpu_ns = 0;
+
+int64_t clock_ns(clockid_t clock) {
+  struct timespec ts;
+  clock_gettime(clock, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
 }
 uint32_t g_log_full_mask() { return g_full; }
 
@@ -72,9 +81,7 @@ void vlogf(const char* fmt, va_list ap) {
   char buf[4608];
   int at = 0;
   if (g_log_origin_ns >= 0) {
-    struct timespec ts;
-    clock_gettime(CLOCK_BOOTTIME, &ts);
-    const int64_t ms = (static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec - g_log_origin_ns) / 1000000;
+    const int64_t ms = (clock_ns(CLOCK_BOOTTIME) - g_log_origin_ns) / 1000000;
     at = snprintf(buf, sizeof buf, "[%lld.%03lld] ", static_cast<long long>(ms / 1000), static_cast<long long>(ms % 1000));
   }
   int n = vsnprintf(buf + at, sizeof buf - 1 - at, fmt, ap);
@@ -92,6 +99,18 @@ void logf(const char* fmt, ...) {
   vlogf(fmt, ap);
   va_end(ap);
 }
+
+void boot_stage(const char* what) {
+  if (g_stages_done || g_log_origin_ns < 0) return;
+  const int64_t now = clock_ns(CLOCK_BOOTTIME), cpu = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
+  logf("ikernel: boot stage: %s (+%lld ms, cpu %lld ms)", what,
+       static_cast<long long>(g_stage_ns ? (now - g_stage_ns) / 1000000 : 0),
+       static_cast<long long>((cpu - g_stage_cpu_ns) / 1000000));
+  g_stage_ns = now;
+  g_stage_cpu_ns = cpu;
+}
+
+void boot_stages_done() { g_stages_done = true; }
 
 void fatal(const char* fmt, ...) {
   va_list ap;

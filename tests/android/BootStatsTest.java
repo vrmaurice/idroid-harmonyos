@@ -34,6 +34,18 @@ public class BootStatsTest {
         b.resume(9000, 20);
         b.sample(11000, 60);
         if (b.fps != 20 || b.first != 2100) throw new AssertionError();
+        BootStats s = new BootStats(0, 0);
+        s.screen(10, BootScreen.BLANK);
+        if (s.logo != -1 || s.home != -1 || !s.watchesScreen()) throw new AssertionError();
+        s.screen(20, BootScreen.LOGO);
+        s.screen(30, BootScreen.LOGO);
+        s.home(40);  // iOS's word, with the logo still there
+        if (s.logo != 20 || !s.watchesScreen()) throw new AssertionError();
+        s.shown(45, true);
+        s.shown(46, false);
+        s.screen(50, BootScreen.HOME);
+        s.screen(60, BootScreen.HOME);
+        if (s.home != 50 || s.shown != 45 || s.watchesScreen()) throw new AssertionError();
         System.out.println("BootStats OK");
     }
 }

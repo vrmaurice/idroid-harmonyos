@@ -27,6 +27,11 @@ extern char g_log_only[256];
 // The app passes its boot's start (elapsedRealtime), so its own stage lines share the clock.
 extern int64_t g_log_origin_ns;
 uint32_t g_log_full_mask();
+// With --log-time, "ikernel: boot stage: WHAT (+N ms, cpu M ms)", both since the stage before: what
+// the time from ikernel's start to its first program goes to, and whether that is work or waiting
+// (scripts/boot-times.py). Silent without --log-time, and for good after boot_stages_done(), called as the first program is entered.
+void boot_stage(const char* what);
+void boot_stages_done();
 // Called when a process takes on a program: applies --only.
 void log_program(const char* base);
 // The kernel's own log descriptor (a dup of the host stderr at a high number); the guest

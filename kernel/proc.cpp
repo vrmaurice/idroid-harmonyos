@@ -632,6 +632,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
+  boot_stage("shared cache: ready");
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
@@ -683,6 +684,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", path_buf, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
   start_swap_drill();
+  boot_stage("first program entered");
+  boot_stages_done();
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;

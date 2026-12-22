@@ -7,7 +7,10 @@
 
 With --log-time (which the app passes on a constrained host), each line starts "[seconds]",
 counted from the boot's start, and the app writes its own stages ("app: first frame",
-"app: home screen ready") on the same clock. Without it, only counts are reported.
+"app: home screen drawn") on the same clock. Without it, only counts are reported.
+"home screen drawn" is the Home Screen on iOS's screen, told from the frame itself; "home screen
+ready" is idroid-installd's word, which can come while the Apple logo still stands. Until "boot
+animation ends" the app's own animation covers iOS's screen, whatever is drawn there.
 
 Landmarks: a guest process's first run is its first "fpac: pid N (path)" line. Every process
 takes that recovery early, on this phone's CPU.
@@ -22,6 +25,7 @@ import zipfile
 STAMP = re.compile(r"^\[(\d+\.\d+)\] ")
 FIRST_RUN = re.compile(r"fpac: pid (\d+) \(([^)]+)\): 1 branches")
 APP_STAGE = re.compile(r"^app: (.*)$")
+KERNEL_STAGE = re.compile(r"^ikernel: boot stage: (.*) \(\+(\d+) ms, cpu (\d+) ms\)$")
 SHED = re.compile(r"proc-budget: shed pid \d+ \(([^,]+),")
 HOST_KILL = re.compile(r"ended without notice: host signal 9")
 DEFERRED = re.compile(r"proc-budget: deferred spawn of (\S+)")
@@ -68,6 +72,7 @@ def main():
 
     timed = False
     stages = []          # (t, what) from the app
+    before = []          # (t, what, ms, cpu ms): ikernel up to its first program
     first_run = {}       # path -> t (or line number)
     sheds = collections.Counter()
     deferred = collections.Counter()
@@ -93,6 +98,10 @@ def main():
         a = APP_STAGE.match(line)
         if a:
             stages.append((when, a.group(1)))
+            continue
+        k = KERNEL_STAGE.match(line)
+        if k:
+            before.append((when, k.group(1), int(k.group(2)), int(k.group(3))))
             continue
         f = FIRST_RUN.search(line)
         if f:
@@ -141,6 +150,11 @@ def main():
         print("  %-22s %s" % (fmt(t), what))
     if timed and last_t is not None:
         print("  %-22s last line" % fmt(last_t))
+
+    if before:
+        print("\n== ikernel, before its first program")
+        for t, what, ms, cpu in before:
+            print("  %-22s %6d ms  (cpu %6d ms)  %s" % (fmt(t), ms, cpu, what))
 
     print("\n== process budget")
     print("  sheds %d, host SIGKILLs %d%s" % (sum(sheds.values()), host_kills,

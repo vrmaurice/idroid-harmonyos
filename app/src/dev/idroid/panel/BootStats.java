@@ -6,6 +6,7 @@ package dev.idroid.panel;
 final class BootStats {
     final long start;
     long launched = -1, connected = -1, ready = -1, first = -1, last = -1;
+    long logo = -1, home = -1, shown = -1;
     long sampled = -1, fps = -1;
     boolean failed, gpu, serviceGpu;
     Process child;
@@ -61,6 +62,30 @@ final class BootStats {
         if (ready < 0) {
             ready = now;
             Kernel.mark(this, now, "home screen ready");
+        }
+    }
+
+    /** Whether the frames are still to be looked at (BootScreen). */
+    synchronized boolean watchesScreen() {
+        return home < 0;
+    }
+
+    /** A frame of iOS's screen shows `screen` (BootScreen). */
+    synchronized void screen(long now, int screen) {
+        if (screen == BootScreen.LOGO && logo < 0 && home < 0) {
+            logo = now;
+            Kernel.mark(this, now, "logo drawn");
+        } else if (screen == BootScreen.HOME && home < 0) {
+            home = now;
+            Kernel.mark(this, now, "home screen drawn");
+        }
+    }
+
+    /** The app's boot animation gives way to iOS's screen, on iOS's word (HomeReady) or without it. */
+    synchronized void shown(long now, boolean word) {
+        if (shown < 0) {
+            shown = now;
+            Kernel.mark(this, now, word ? "boot animation ends" : "boot animation ends (home-ready never came)");
         }
     }
 }

@@ -197,6 +197,7 @@ int main(int argc, char** argv) {
   rlimit was, files;
   bool have_limits = fileport::raise_open_files(was, files);
   log_init();
+  boot_stage("arguments read");
   compat::init_caps();
   (void)commpage::ncpu();  // cache host CPU count before any threads/forks exist
   if (!have_limits) logf("ikernel: cannot read open-file limit");
@@ -239,18 +240,21 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  boot_stage("shared arena");
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes
   wifi::init();
   if (wifi_socket) wifi::enable();
   iokit::init();
+  boot_stage("IOKit registry");
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
   if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
     logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests
   if (torch_socket) hostlink::serve_torch(torch_socket);
+  boot_stage("battery, Wi-Fi and torch links");
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
@@ -266,9 +270,11 @@ int main(int argc, char** argv) {
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
   // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
   if (first_pid == 1) gpu::write_corevideo_alignment();
+  boot_stage("kernel state");
   vm::reserve_all();
   install_signal_handlers();
   install_seccomp();
+  boot_stage("address space and traps");
   char* gargv[64];
   int gargc = 0;
   for (int k = i; k < argc && gargc < 63; ++k) gargv[gargc++] = argv[k];
