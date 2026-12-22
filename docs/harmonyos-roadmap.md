@@ -141,9 +141,31 @@ To do:
       | Notes usable 25 s after the tap | 2 (two of the six with dumps) | 3 | **7** |
       | Notes' process started after | 0.1 s to never | 0.2, 0.2, 5.6, over 31 s | 0.1 to 0.5 s |
       | Home Screen drawn, scan boot left out | 44 to 86 s | 46 to 60 s | 16, 28, 29, 41, 64, 85 s |
-- [ ] **Next: Clock and Photos as the third and fourth app.** On screen 25 s after the tap in 2 and 1 of 4 boots of 576 (not
-      compared with older builds). Clock's process starts within 0.2 s; in one hung boot it waited in
-      libsystem_containermanager for a reply, before its first screen.
+- [x] Clock and Photos as the third and fourth app (APK 579, 2026-12-22). The cause was a regression of the wait fix
+      (43ccb668, APK 572): PosterBoard, the wallpaper process, did not get a slot at boot. Its start waits 1 s at most since
+      then, and the boot services keep their slots from it. RunningBoard asks about 5 times in 10 s, then never again.
+      Before (573) it started at the first request in 4 boots of 4; on 576 it never did in 6 boots of 12. Without it
+      the icon service waits for PosterBoard for good, and SpringBoard's main thread for the icon service (22 s in two dumps).
+  - From its second request on, PosterBoard (InputUI too) may take the slot of a boot service that does not hold the
+    screen up at that moment, and waits 3 s (577). It has started at the second request at the latest since, in 16 boots.
+  - manageddeviced makes room as an app does once apps are opened (579). SpringBoard asks it at each launch; put off, it
+    came 10 to 30 s after the tap, and Clock did not open in 3 boots of 9 (577, 578).
+  - Tried and taken out again (578): the icon service never gives its slot up once apps are opened. In one boot of three
+    Settings did not open all the same.
+
+      | On screen 22 to 25 s after the tap | 576 | 577 | 579 |
+      | --- | --- | --- | --- |
+      | Settings | all | 5 of 6 | **7 of 7** |
+      | Notes | 7 of 7 | 5 of 6 (scan boot missed) | **7 of 7** |
+      | Clock | 5 of 9 | 5 of 6 | **6 of 7** |
+      | Photos | 1 of 4 | 6 of 6 | **6 of 7** |
+- [ ] **Next: the launches that still fail** (2 of 28 on 579). Photos: manageddeviced had been put off for 10 s when the tap
+      came. It is shed as idle again and again (tier 0), and SpringBoard asks for it at once. Clock: its process was never
+      started, with manageddeviced running since 5 s before the tap; cause unknown, take a dump of SpringBoard and runningboardd.
+- [ ] mobiletimerd, which rings Clock's alarms and timers, never answers: it is shed within 20 s of nearly every start, in all 15
+      boots looked at (572 to 576), with 11 to 21 messages waiting, the oldest since the boot. It waits in NanoRegistry, as tccd and Clock
+      do (dumps). fwprep's constrained list removes nanoregistryd, though launchd.go says tccd never answers without it
+      (issue #43). Try leaving nanoregistryd on; it costs a slot. Alarms and timers are not tested.
 - [ ] A boot can hang for good 2 s in, with launchd alone (576, one boot; one in 179 saved logs). launchd spins, mostly in the
       host's kernel, at pc 0x2d000001d3899458, a branch to a signed pointer that every other boot recovers from.
       Guess: the signature's bits 48-55 are zero, so with the top byte ignored the address is valid, and HongMeng
@@ -283,6 +305,8 @@ Done when Goal 2 holds.
   and 74 s.
 - 2026-12-22: APKs 573 (the code before 572) and 574 (572 again) compared: Notes was as unreliable before. 574 is on the
   phone.
+- 2026-12-22: APKs 577 to 579 on the phone: PosterBoard gets its slot again (a regression of 572); Settings, Notes, Clock and
+  Photos opened in 26 of 28 launches.
 - 2026-12-22: APK 576 on the phone: Notes opens as the second app in 7 of 7 boots; PerfPowerServices left out.
 - 2026-12-22: APK 560 built: the shared cache's code is read through once per app update, not at every boot. Includes
   559.

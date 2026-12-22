@@ -1226,6 +1226,11 @@ thread_local bool t_own_app_spawn = false;  // the app itself, not yet started: 
 thread_local bool t_boot_starved = false;
 // Shedding for a spawn that holds the person up right now (ipc::blocking_at).
 thread_local bool t_blocking = false;
+// Shedding for one of SpringBoard's helpers (PosterBoard, InputUI) that was refused before in this
+// boot. RunningBoard asks a few times in 10 s and then never again: without PosterBoard the icon
+// service waits for it for good, and SpringBoard's main thread for the icon service, at the first app
+// whose icon it has not drawn yet (on the phone, 4 boots of 5 without it, none of 4 with it).
+thread_local bool t_helper_again = false;
 constexpr int64_t kSwapRefusedNs = 300000000000LL;  // a process that stayed is killed for 5 min
 
 // The budget's first choice: a child of launchd swaps out instead of dying (swap_in.cpp). The
@@ -1291,6 +1296,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
     int64_t busy_ns;  // first-boot daemons: when it last used CPU
     int64_t boot_keep_ns;  // Proc's
     bool boot_service, boot_asked;
+    bool last;  // still owes SpringBoard an answer: goes only when no other can (t_helper_again)
     char path[256];
   };
   static thread_local Victim victims[kMaxProcs];
@@ -1391,6 +1397,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       victims[n].boot_keep_ns = p.boot_keep_ns;
       victims[n].boot_service = p.boot_service;
       victims[n].boot_asked = p.boot_asked;
+      victims[n].last = false;
       snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
       ++n;
     }
@@ -1426,9 +1433,10 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
              ipc::vip_out_ns(v.pid) == 0;
     };
     for (int i = 0; i < n; ++i) {
-      if ((!t_own_app_spawn && ipc::serves_blocking(victims[i].pid)) ||
-          (booting() && (owes_answer(victims[i]) ||
-                         (now < victims[i].boot_keep_ns && (!t_blocking || victims[i].boot_service))))) {
+      const bool boot_keeps = booting() && (owes_answer(victims[i]) ||
+                                            (now < victims[i].boot_keep_ns && (!t_blocking || victims[i].boot_service)));
+      victims[i].last = boot_keeps;
+      if ((!t_own_app_spawn && ipc::serves_blocking(victims[i].pid)) || (boot_keeps && !t_helper_again)) {
         note(why_waited, victims[i].path);
         continue;
       }
@@ -1517,8 +1525,9 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
   for (int i = 1; i < n; ++i) {
     Victim cur = victims[i];
     int j = i - 1;
-    while (j >= 0 && (victims[j].tier > cur.tier ||
-                      (victims[j].tier == cur.tier && victims[j].start_ns > cur.start_ns))) {
+    while (j >= 0 && (victims[j].last != cur.last   ? victims[j].last
+                      : victims[j].tier != cur.tier ? victims[j].tier > cur.tier
+                                                    : victims[j].start_ns > cur.start_ns)) {
       victims[j + 1] = victims[j];
       --j;
     }
@@ -1877,7 +1886,10 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   {
     // One of the tuning's `spare` programs (by its path's last component, or for xpcproxy by its
     // job label's last component): it makes room as a service the app waits on does.
-    if (spawn_in_list(tune().spare, what, label)) {
+    // So does manageddeviced: SpringBoard's main thread asks it (AppRestrictions) at each app launch,
+    // on a queue, which ipc::blocking_at does not see. Put off, it came 10 to 30 s after the tap and
+    // the app never opened (Clock, 3 boots of 9). It is not one of `spare`: the slot is not kept for it.
+    if (spawn_in_list(tune().spare, what, label) || (!booting() && spawn_in_list("manageddeviced", what, label))) {
       demand = std::max(demand, 1);
       boot_demand = std::max(boot_demand, 1);
       spare_spawn = true;
@@ -1949,9 +1961,17 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   // retry it), then is deferred; launchd tries it again, and the room is there by then.
   // What is already on its way out counts: nothing more is shed for it.
   // Until the first app opens, SpringBoard's own helpers (InputUI, PosterBoard) and what holds the
-  // screen up wait 1 s at most: RunningBoard asks again for the former, and the services those slots
-  // are kept for cannot check in with launchd meanwhile.
-  const int64_t wait_ns = (blocking || (app && booting() && is_system_ui_app(what)) ? std::min(tune().wait_app_ms, 1000)
+  // screen up wait 1 s at most: the services those slots are kept for cannot check in with launchd
+  // meanwhile. RunningBoard asks again for a helper, but only a few times: from the second on it waits
+  // as an app does, and takes the slot of a service that does not hold the screen up (t_helper_again).
+  const bool helper = app && booting() && is_system_ui_app(what);
+  // By name; only launchd's spawns come here for these, one at a time (the spawn gate).
+  static uint64_t refused_helpers[8];
+  const uint64_t helper_hash = helper ? std::hash<std::string_view>{}(what) | 1 : 0;
+  const bool helper_again =
+      helper && std::find(std::begin(refused_helpers), std::end(refused_helpers), helper_hash) != std::end(refused_helpers);
+  if (helper_again) logf("ikernel: proc-budget: %s was refused before in this boot: boot services give way", what);
+  const int64_t wait_ns = (blocking || (helper && !helper_again) ? std::min(tune().wait_app_ms, 1000)
                            : app ? tune().wait_app_ms : boot_demand > 0 ? tune().wait_vip_ms
                                                    : demand > 0 ? tune().wait_demand_ms : 0) * 1000000LL;
   const int64_t began = steady_now_ns();
@@ -1974,12 +1994,14 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
       t_blocking = blocking;
       t_own_app_spawn = app && !is_system_ui_app(what);  // SpringBoard's helpers leave no app behind
       t_boot_starved = starved || (blocking && round > 0);
+      t_helper_again = helper_again;
       const int shed = shed_for_proc_budget(hard_cap - 1, true, round > 0 || demand > 0 || app,
                                             boot_demand > 0 || app, app || boot_demand > 0);
       t_app_spawn = false;
       t_own_app_spawn = false;
       t_boot_starved = false;
       t_blocking = false;
+      t_helper_again = false;
       live = count_live_procs(&shedding);
       (void)shed;
     }
@@ -2009,6 +2031,12 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
     logf("ikernel: proc-budget: spawn of %s waited %lld ms for a slot (%s)", label, static_cast<long long>(waited_ms),
          live < hard_cap ? "got one" : "deferred");
   if (live >= hard_cap) {
+    if (helper && !helper_again)
+      for (uint64_t& h : refused_helpers)
+        if (!h) {
+          h = helper_hash;
+          break;
+        }
     // Which program waits: for xpcproxy, its arguments name the job launchd is starting.
     char args[256] = {};
     if (argv) {
