@@ -44,20 +44,28 @@ The only exception is a regression that stops iOS booting.
   - time to launchd, backboardd's first frame, Apple logo, SpringBoard, Home Screen
   - sheds per boot and per minute when idle
   - each app's time from tap to first frame
-- [ ] Record a baseline of 3 boots on the current build in this file. So far (APKs 557–558, 2026-12-21):
+- [x] Record a baseline of 3 boots on the current build in this file. APK 561, 2026-12-22, saved code-site list in use:
 
-      | Stage | 557 | 558 |
-      | --- | --- | --- |
-      | ikernel started | 1.4 s | 1.4 s |
-      | launchd first runs | 22.1 s | — |
-      | SpringBoard / backboardd first run | 28.3 / 28.9 s | — |
-      | first frame (Apple logo) | 33.1 s | 31.1 s |
-      | `home-ready` signal | never (installd killed) | 110.5 s, but the logo was still up at ~173 s |
-      | Home Screen visible | ≤ 9 min (not timed) | not timed (the app was left at ~173 s) |
-      | sheds / host kills | 170 / 170 | — |
-- [ ] A reliable "Home Screen visible" stage. installd's `home-ready` fires while the logo is still up, so the
-      measurement needs to read the screen (for example, the first frame after the logo's frames stop) or a later
-      SpringBoard signal.
+      | Stage | 558 (one boot) | 561, boot 1 | 561, boot 2 | 561, boot 3 |
+      | --- | --- | --- | --- | --- |
+      | launchd first runs | 23.1 s | 2.0 s | 2.0 s | 2.0 s |
+      | SpringBoard first runs | 28.0 s | 5.5 s | 5.2 s | 4.9 s |
+      | Apple logo drawn (under the boot animation) | not marked | 6.8 s | 6.6 s | 6.2 s |
+      | first frame | 36.5 s | 7.0 s | 7.0 s | 7.0 s |
+      | `home-ready` signal | 87.7 s | 71.0 s | 92.7 s | 76.8 s |
+      | boot animation ends | not marked | 74.0 s | 95.7 s | 79.8 s |
+      | **Home Screen drawn** | crashed at ~138 s | **123.9 s** | **208.6 s** | **170.6 s** |
+      | sheds, whole log | 43 | 78 | 72 | 117 |
+
+      561's first boot after the install, which reads the cache's code (21.8 s), drew the Home Screen at 118.2 s.
+- [x] A reliable "Home Screen visible" stage. installd's `home-ready` fires 50 to 116 s before the Home Screen is up,
+      so the app looks at each frame during the boot (`BootScreen.java`) and marks `logo drawn` and `home screen drawn`,
+      the latter by the Dock's icons. It also marks `boot animation ends`, when its own animation stops covering iOS's
+      screen. Screenshots on the phone agree with the marks (561).
+- [x] iDroid closed by itself at about 140 s, on 558 and 560: iOS's first haptic went to Huawei's RichTap `HapticPlayer`,
+      which throws on its own thread because the container's vibrator service cannot read its effects. 561 uses Android's
+      public effects there (`RichTapHaptics.java`); four boots without a crash. The four Java crashes of 2026-12-21 are
+      probably the same. Not checked: that the phone does vibrate.
 - [x] iDroid's own guest daemons on the spare list (APK 558): idroid-installd was killed 2 s after its start on
       every boot, so `home-ready` never came and the boot-screen buttons stayed over the Home Screen. idroid-dns
       was killed up to 23 times a boot.
@@ -68,17 +76,28 @@ The only exception is a regression that stops iOS booting.
 ## Milestone 1 — Faster boot
 
 What we know:
-- The logo appears at about 2:30. Nothing yet says what fills that time.
 - About 100 sheds per boot. Daemons are killed and respawned while SpringBoard waits on them.
 - SpringBoard's main thread blocks in turn on audiomxd, bluetoothd and mobileactivationd. Build 556's escape
   (spare programs give way after 20 s) and the audiomxd spare entry fixed the stall, but each wait still costs up to 20 s.
 - fwprep constrained mode already disables mobileassetd, nsurlsessiond, nehelper, localizationswitcherd and duetexpertd.
 
 To do:
-- [ ] Profile the time from app start to logo: app start → fwprep → ikernel → launchd → backboardd first frame.
-      **Found:** 19 s with nothing logged between ikernel's setup (2.9 s) and launchd's first instruction (22.1 s).
-- [ ] The logo appears at about 31 s here (first frame), but the user sees it at about 2:30. Find out what the
-      user's clock counts: a cold app start, the firmware check, or something before the boot.
+- [x] Profile the time from app start to logo. 14 to 22 s of it was `patch_shared_cache_fast_svc` (`kernel/loader.cpp`):
+      without seccomp traps it read the code of nearly every library in the shared cache, on every boot.
+      **Fixed in APK 560:** the places are kept in `files/ikernel.code-sites` (`kernel/code_sites.h`) and used while the
+      cache files and ikernel are the same; reading them back takes 1 to 2 ms. The first boot after each app update still
+      reads the code, so measure from the second.
+- [ ] The logo is drawn at about 7 s, but the app's boot animation covers it until 3 s after `home-ready` (74 to 96 s);
+      then the logo stands until the Home Screen. (Before APK 558 `home-ready` never came and the animation stayed for its
+      120 s limit, which explains the logo "at 2:30".) Decide what should end the animation: the logo's first frame, or
+      the Home Screen's.
+- [ ] **Next: the wait for the Home Screen.** It varies from 118 to 209 s while everything before it is steady. Daemons
+      on the boot path wait 20 s for a slot before spare programs give way (47 to 74 such escapes a log), and some wait
+      over 2 minutes (mobiletimerd 169 s, siriactionsd 130 s). In all four boots the Home Screen is drawn within 1 s
+      of the Spotlight helper's first run: find what that start waits on.
+- [ ] Three services on fwprep's constrained disabled list still run: AudioConverterService,
+      PerfPowerTelemetryClientRegistrationService and WiFiCloudAssetsXPCService (121 deferred spawns in the 9-minute log
+      of APK 557). The list only removes LaunchDaemons, and these look like XPC services inside frameworks.
 - [ ] Profile logo → Home Screen: which daemons SpringBoard waits on, and for how long.
 - [ ] Disable more daemons the Home Screen and must-work apps don't need (fwprep `launchdConstrainedDisabledLabels`).
       Start with the top churners in the shed counts.
@@ -141,6 +160,8 @@ To do:
       within about 2 s by evicting a busy daemon that isn't serving SpringBoard or that app. Stay well under the 10 s
       watchdog.
 - [ ] Don't let the boot-starvation escape take spare programs once the Home Screen is up.
+      Confirmed in APK 557's log: it fired 98 times in 9 minutes, about 11 a minute to the end, mostly for siriactionsd
+      (37) and mobiletimerd (26). The code has no check that the boot is over.
 - [ ] Photos: capture the misdrawn buttons and find the cause (CPU renderer gap, or a missing symbol or font asset).
 - [ ] Widgets: get Weather and Calendar to draw, or leave them blank by choice, without stalling.
 - [ ] Diagnose the Notes crash (guest `SIGSEGV`), and the one-off chronod host `SIGSEGV` in
@@ -148,6 +169,8 @@ To do:
 - [ ] Find out why a tap on an icon sometimes starts no app process (the touch path, not swapping).
 - [ ] Add the missing wake triggers: `task_for_pid`, and memory access to a swapped-out task.
 - [ ] Soak and regression tests (swapping phase 5):
+  - host tests: 11 of the 24 that `scripts/test-host.sh` builds do not link on this branch, because the files they
+    take from `kernel/` now need others (`swap_record.cpp`, `vm.cpp`, `host_caps.cpp`). The script stops at the first.
   - guest and ABI tests for restartable calls
   - swap-in-a-loop tests
   - emulator runs with a forced low cap (`--max-procs 20`)
@@ -186,6 +209,12 @@ Done when Goal 2 holds.
 
 ## Log
 
+- 2026-12-22: APK 561 on the phone: the scan fix confirmed (launchd at 2.0 s, was 23.1 s), the haptics crash found and
+  fixed, the 3-boot baseline recorded (Home Screen at 124, 209 and 171 s).
+- 2026-12-22: APK 560 built: the shared cache's code is read through once per app update, not at every boot. Includes
+  559.
+- 2026-12-22: APK 559 built: startup stage timing in ikernel, and the logo and Home Screen told from iOS's frames. Not
+  installed yet (the phone was not reachable). The 3-boot baseline is to be taken with it.
 - 2026-12-21: Milestone 0 tooling landed (`--log-time`, app stage marks, `boot-times.py`, `devlink.py tap/open`).
   APK 558 adds idroid-installd and idroid-dns to the spare list.
 - 2026-12-21: roadmap written. APK 556 boots to the Home Screen in about 4½ min. Photos opens. Settings after Photos
