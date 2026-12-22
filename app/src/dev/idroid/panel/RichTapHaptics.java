@@ -24,6 +24,12 @@ final class RichTapHaptics extends Haptics {
 
     /** Null unless the device has a player that supports HE 1. */
     static RichTapHaptics create(Context c) {
+        // HarmonyOS's Android container (AnCo; VDE-AL10, Android 16) has Huawei's HapticPlayer, but
+        // its vibrator service cannot read what the player sends ("Unexpected vibration effect type
+        // token in parcel"). The player calls it on its own thread, so the exception passes tap()'s
+        // catch and ends the app at iOS's first tap. Huawei's own Android ends at 12, so a later one
+        // is the container. Use Android's public effects there.
+        if (Build.VERSION.SDK_INT >= 33 && "HUAWEI".equalsIgnoreCase(Build.MANUFACTURER)) return null;
         try {
             return new RichTapHaptics(c);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
