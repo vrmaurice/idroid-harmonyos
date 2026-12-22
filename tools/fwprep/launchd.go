@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 
 	"github.com/blacktop/go-plist"
 )
@@ -425,8 +426,7 @@ var launchdConstrainedDeferLabels = map[string]bool{
 // Background Watch/Duet/Books/Maps/logging/time daemons disabled only under
 // `-constrained-procs` to eliminate repeated on-demand respawn churn against the
 // 32-process host ceiling. Daemons whose clients retry-loop on bootstrap_look_up
-// (bluetoothd, wifid, PerfPowerServices, biometrickitd, audiomxd) are intentionally
-// left enabled on-demand.
+// (bluetoothd, wifid, biometrickitd, audiomxd) are intentionally left enabled on-demand.
 var launchdConstrainedDisabledLabels = []string{
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -447,7 +447,7 @@ var launchdConstrainedDisabledLabels = []string{
 	// 29-slot host never has room for them: launchd then spends its time on spawns the process
 	// budget turns down (seen: each refused every few seconds for minutes), and SpringBoard
 	// waits on launchd behind them. None is on the Home Screen's path. Not here, though they churn
-	// as much: bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, biometrickitd and
+	// as much: bluetoothd, wifid, WirelessRadioManager, biometrickitd and
 	// mobileactivationd (see launchdDisabledLabels), mDNSResponder (idroid-dns resolves
 	// through it), accountsd (SpringBoard asks it before the Home Screen) and siriactionsd
 	// (without it every Control widget's extension stops at each boot). Loses, here: the
@@ -468,9 +468,13 @@ var launchdConstrainedDisabledLabels = []string{
 	"com.apple.captiveagent",
 	"com.apple.wifi.WiFiCloudAssetsXPCService",
 	"com.apple.AppSSODaemon",
+	// Battery statistics (PowerLog). SpringBoard, runningboardd and chronod ask it in a synchronous
+	// request, so with no slot for it they stood still behind it: runningboardd, which starts the
+	// apps, for 29 and 36 s while Notes was being opened (a phone, two boots of two).
+	"com.apple.PerfPowerServices",
 }
 
-const launchdConstrainedStampSuffix = "constrained-v6\n"
+const launchdConstrainedStampSuffix = "constrained-v7\n"
 
 func launchdPruneStamp(constrainedProcs bool) string {
 	if constrainedProcs {
@@ -544,6 +548,9 @@ func pruneLaunchdCacheFor(root string, constrainedProcs bool) error {
 	}
 
 	watch := isWatch(root)
+	if constrainedProcs && !watch {
+		reportUnprunable(doc, launchdConstrainedDisabledLabels)
+	}
 	pruneLaunchdDocWithMode(doc, watch, constrainedProcs)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
@@ -616,6 +623,45 @@ func disabledLabels(watch bool) []string {
 		}
 	}
 	return append(out, watchDisabledLabels...)
+}
+
+// placesOf lists where in a job cache a label is named, outside LaunchDaemons: as a key, or as a
+// job's Label. An XPC service inside a framework is one such: pruning leaves it as it is.
+func placesOf(v any, label, at string) []string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for key, sub := range m {
+		if at == "" && key == "LaunchDaemons" {
+			continue
+		}
+		if key == label || (key == "Label" && sub == label) {
+			out = append(out, at+"/"+key)
+			continue
+		}
+		out = append(out, placesOf(sub, label, at+"/"+key)...)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// reportUnprunable says on stderr which labels are no LaunchDaemon, so that disabling them does nothing.
+func reportUnprunable(doc map[string]any, labels []string) {
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	have := map[string]bool{}
+	for _, raw := range lds {
+		if job, ok := raw.(map[string]any); ok {
+			label, _ := job["Label"].(string)
+			have[label] = true
+		}
+	}
+	for _, l := range labels {
+		if !have[l] {
+			fmt.Fprintf(os.Stderr, "fwprep: %s is no LaunchDaemon, still enabled; named at %q\n", l, placesOf(doc, l, ""))
+		}
+	}
 }
 
 func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWithMode(doc, false, false) }

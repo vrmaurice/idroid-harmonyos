@@ -1959,6 +1959,7 @@ func TestConstrainedProcsPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := filepath.Join(xpc, "launchd.plist")
+	const ppsKey = "/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist"
 	orig := map[string]any{
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist": map[string]any{
@@ -1971,6 +1972,11 @@ func TestConstrainedProcsPrune(t *testing.T) {
 				"RunAtLoad":    true,
 				"KeepAlive":    true,
 				"MachServices": map[string]any{"com.apple.bluetoothd": true},
+			},
+			ppsKey: map[string]any{
+				"Label":        "com.apple.PerfPowerServices",
+				"RunAtLoad":    true,
+				"MachServices": map[string]any{"com.apple.powerlog.plxpclogger.xpc": true},
 			},
 			"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{
 				"Label":     "com.apple.chronod",
@@ -2002,6 +2008,9 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	if bt["RunAtLoad"] != true {
 		t.Fatalf("standard mode stripped bluetoothd RunAtLoad: %#v", bt)
 	}
+	if lds[ppsKey] == nil {
+		t.Fatal("standard mode dropped PerfPowerServices")
+	}
 	if lds[locationJobKey] == nil {
 		t.Fatal("standard mode missing idroid-location job")
 	}
@@ -2030,6 +2039,9 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	if ch["RunAtLoad"] != true {
 		t.Fatalf("constrained mode stripped chronod RunAtLoad: %#v", ch)
 	}
+	if lds[ppsKey] != nil {
+		t.Fatalf("constrained mode kept PerfPowerServices: %#v", lds[ppsKey])
+	}
 	if lds[locationJobKey] != nil {
 		t.Fatalf("constrained mode kept eager idroid-location job: %#v", lds[locationJobKey])
 	}
@@ -2042,5 +2054,19 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	bt = lds["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].(map[string]any)
 	if bt["RunAtLoad"] != true {
 		t.Fatalf("restored standard mode did not restore bluetoothd RunAtLoad: %#v", bt)
+	}
+	if lds[ppsKey] == nil {
+		t.Fatal("restored standard mode did not restore PerfPowerServices")
+	}
+}
+
+func TestPlacesOf(t *testing.T) {
+	doc := map[string]any{
+		"LaunchDaemons": map[string]any{"a.plist": map[string]any{"Label": "com.x"}},
+		"XPCServices":   map[string]any{"com.x": map[string]any{}, "/b": map[string]any{"Label": "com.x"}},
+	}
+	got := placesOf(doc, "com.x", "")
+	if want := []string{"/XPCServices//b/Label", "/XPCServices/com.x"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("placesOf = %q, want %q", got, want)
 	}
 }
