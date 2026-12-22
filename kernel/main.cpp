@@ -225,6 +225,7 @@ int main(int argc, char** argv) {
     size_t slash = d.find_last_of('/');
     if (slash != std::string::npos) d.resize(slash);
     hostlink::g_volume_socket = strdup((d + "/volume.sock").c_str());
+    loader::keep_code_sites(strdup((d + "/ikernel.code-sites").c_str()));
   }
   {
     // A boot starts with no POSIX shared memory objects.

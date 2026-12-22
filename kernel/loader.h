@@ -29,6 +29,9 @@ const char* known_path(uint64_t dev, uint64_t ino);
 // The guest directory of the firmware's shared cache (the OS cryptex's, or the System
 // volume's where the firmware has no cryptex).
 const char* shared_cache_dir();
+// The host file that keeps where the cache's code is rewritten from one boot to the next
+// (code_sites.h). None set: the code is read through at each boot.
+void keep_code_sites(const char* host_path);
 void map_shared_cache(const char* guest_dir);
 // Resets guest VM and prepares the shared cache for a fresh exec: when this process
 // inherited pristine read-only/RX shared cache mappings, keeps them intact and only

@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "code_sites.h"
 #include "commpage.h"
 #include "compat/host_caps.h"
 #include "darwin.h"
@@ -494,30 +495,29 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   }
 }
 
-// Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
-// guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
-// userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
-void patch_shared_cache_fast_svc() {
+const char* g_code_sites_file = nullptr;
+
+// Calls each(image header, its path) for every image of the mapped cache.
+template <class F>
+void each_cache_image(F each) {
   const uint64_t base = g_cache.base;
-  if (!base) return;
   uint32_t images[2];  // imagesOffset, imagesCount
   memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
   if (images[1] > 20000) return;
-
-  const bool need_udf_svc = !compat::caps().has_seccomp_trap;
-  const bool need_strip_hint_pac = compat::caps().need_strip_hint_pauth();
-  const plain_forms::Lacks pac_lacks{true, false, false, true};
-  std::vector<std::pair<uint64_t, uint32_t>> word_patches;
-  size_t total_svc = 0, total_udf_svc = 0, total_tpidr = 0, total_pac = 0;
-
   for (uint32_t idx = 0; idx < images[1]; ++idx) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
-    const char* name = reinterpret_cast<const char*>(base + info.path_offset);
-    if (strcmp(name, "/usr/lib/system/libcorecrypto.dylib") == 0) {
-      note_corecrypto(info.address);
-      continue;
-    }
+    each(info.address, reinterpret_cast<const char*>(base + info.path_offset));
+  }
+}
+
+constexpr char kCoreCryptoPath[] = "/usr/lib/system/libcorecrypto.dylib";
+
+// Finds the instructions patch_shared_cache_fast_svc() rewrites, by reading the cache's code.
+void scan_code_sites(bool need_udf_svc, bool need_strip_hint_pac, code_sites::Sites* out) {
+  const plain_forms::Lacks pac_lacks{true, false, false, true};
+  each_cache_image([&](uint64_t header, const char* name) {
+    if (strcmp(name, kCoreCryptoPath) == 0) return;
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
                    strcmp(name, "/usr/lib/dyld") == 0 ||
                    strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
@@ -526,14 +526,14 @@ void patch_shared_cache_fast_svc() {
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libsystem_pthread.dylib") == 0;
-    if (!do_svc && !do_tpidr && !need_udf_svc && !need_strip_hint_pac) continue;
+    if (!do_svc && !do_tpidr && !need_udf_svc && !need_strip_hint_pac) return;
 
     uint32_t mh[8];
-    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
-    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
-    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    memcpy(mh, reinterpret_cast<const void*>(header), sizeof mh);
+    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) return;
+    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(header + 32);
 
-    std::vector<uint64_t> svc_sites;
+    const size_t svc_before = out->svc.size();
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
       uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
       if (len < 8 || len > mh[5] - at) break;
@@ -552,8 +552,7 @@ void patch_shared_cache_fast_svc() {
             for (uint64_t i = 0; i < nw; ++i) {
               uint32_t insn = w[i];
               if (do_tpidr && (insn & kMrsTpidrMask) == kMrsTpidrEl0) {
-                word_patches.emplace_back(saddr + i * 4, kMovFromXzr | (insn & 31u));
-                ++total_tpidr;
+                out->words.push_back({saddr + i * 4, insn, kMovFromXzr | (insn & 31u)});
               } else if (insn == kSvcInsn) {
                 if (do_svc && i + 1 < nw && is_safe_svc_next(w[i + 1])) {
                   // Keep sigreturn (184) and indirect syscall (0) on the signal path so Linux's
@@ -562,19 +561,14 @@ void patch_shared_cache_fast_svc() {
                   bool skip_fast = (prev == 0xD2801710u || prev == 0x52801710u ||  // movz x16/w16, #184
                                     prev == 0xD2800010u || prev == 0x52800010u);   // movz x16/w16, #0
                   if (!skip_fast) {
-                    svc_sites.push_back(saddr + i * 4);
+                    out->svc.push_back(saddr + i * 4);
                     continue;
                   }
                 }
-                if (need_udf_svc) {
-                  word_patches.emplace_back(saddr + i * 4, compat::kSvcTrapUdf);
-                  ++total_udf_svc;
-                }
+                if (need_udf_svc) out->words.push_back({saddr + i * 4, insn, compat::kSvcTrapUdf});
               } else if (need_strip_hint_pac) {
-                if (const uint32_t p = plain_forms::plain_form(insn, pac_lacks)) {
-                  word_patches.emplace_back(saddr + i * 4, p);
-                  ++total_pac;
-                }
+                if (const uint32_t p = plain_forms::plain_form(insn, pac_lacks))
+                  out->words.push_back({saddr + i * 4, insn, p});
               }
             }
           }
@@ -582,39 +576,125 @@ void patch_shared_cache_fast_svc() {
       }
       at += len;
     }
+    if (out->svc.size() > svc_before) out->groups.push_back(static_cast<uint32_t>(out->svc.size() - svc_before));
+  });
+}
 
-    if (!svc_sites.empty()) {
-      uint64_t tramp_len = vm::round_up(0x20 + svc_sites.size() * 24);
-      uint64_t tramp = alloc_trampoline_near(svc_sites.front(), svc_sites.back() + 4, tramp_len);
-      bool emitted = tramp && emit_svc_trampoline(tramp, tramp_len, svc_sites);
-      if (emitted) {
-        if (g_nro_ranges < kMaxRoRanges) {
-          g_ro_ranges[g_nro_ranges++] = {tramp, tramp + tramp_len};
-        } else {
-          g_cache_overflow = true;
-        }
-        for (size_t i = 0; i < svc_sites.size(); ++i) {
-          uint32_t b_insn = 0;
-          if (encode_b(svc_sites[i], tramp + 0x20 + i * 16, &b_insn)) {
-            word_patches.emplace_back(svc_sites[i], b_insn);
-            ++total_svc;
-          } else if (need_udf_svc) {
-            word_patches.emplace_back(svc_sites[i], compat::kSvcTrapUdf);
-            ++total_udf_svc;
-          }
-        }
-      } else if (need_udf_svc) {
-        for (uint64_t site : svc_sites) {
-          word_patches.emplace_back(site, compat::kSvcTrapUdf);
+// What a saved list has to have been made from: these files of the cache and of fwprep's words
+// beside it (applied before the scan), this ikernel, and what it looks for.
+bool code_sites_key(bool need_udf_svc, bool need_strip_hint_pac, code_sites::Key* key) {
+  char dir[path::kMax], p[path::kMax + 300];
+  if (path::resolve(g_cache_dir, true, dir) != 0) return false;
+  DIR* d = opendir(dir);
+  if (!d) return false;
+  bool ok = true;
+  while (dirent* e = readdir(d)) {
+    if (!is_cache_file(e->d_name) && strncmp(e->d_name, "idroid-", 7) != 0) continue;
+    snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+    ok = code_sites::add_file(&key->files, p) && ok;
+  }
+  closedir(d);
+  memcpy(key->uuid, g_cache.uuid, sizeof key->uuid);
+  key->mode = (need_udf_svc ? 1 : 0) | (need_strip_hint_pac ? 2 : 0) | (g_cache_metal ? 4 : 0) |
+              (gpu::present() ? 8 : 0);
+  return code_sites::add_file(&key->scanner, "/proc/self/exe") && ok;
+}
+
+// Whether every site is in the cache's read-only part and holds the instruction it was saved with.
+bool code_sites_hold(const code_sites::Sites& sites) {
+  auto holds = [](uint64_t addr, uint32_t was) {
+    if (addr & 3) return false;
+    for (int i = 0; i < g_nro_ranges; ++i)
+      if (addr >= g_ro_ranges[i].lo && addr < g_ro_ranges[i].hi)
+        return *reinterpret_cast<const uint32_t*>(addr) == was;
+    return false;
+  };
+  for (const auto& w : sites.words)
+    if (!holds(w.addr, w.was)) return false;
+  for (const uint64_t addr : sites.svc)
+    if (!holds(addr, kSvcInsn)) return false;
+  return true;
+}
+
+// The sites, from the last boot's list where it is this cache's, else from the code itself, which
+// is then saved. Where only a few libraries are read (a host with seccomp traps) no list is kept.
+void find_code_sites(bool need_udf_svc, bool need_strip_hint_pac, code_sites::Sites* sites) {
+  code_sites::Key key;
+  const bool keep = g_code_sites_file && (need_udf_svc || need_strip_hint_pac) &&
+                    code_sites_key(need_udf_svc, need_strip_hint_pac, &key);
+  const char* why = nullptr;
+  if (keep && code_sites::load(g_code_sites_file, key, sites, &why)) {
+    if (code_sites_hold(*sites)) {
+      ILOG(kLoad, "code sites: %zu words and %zu svc from %s", sites->words.size(), sites->svc.size(),
+           g_code_sites_file);
+      boot_stage("shared cache: code sites read back");
+      return;
+    }
+    why = "not what the code holds";
+    *sites = code_sites::Sites{};
+  }
+  scan_code_sites(need_udf_svc, need_strip_hint_pac, sites);
+  boot_stage("shared cache: code scanned");
+  if (!keep) return;
+  const bool saved = code_sites::save(g_code_sites_file, key, *sites);
+  logf("ikernel: code sites: the saved list is %s: the cache's code was read through, %zu words and %zu svc%s", why,
+       sites->words.size(), sites->svc.size(), saved ? " saved" : "; cannot save them");
+}
+
+// Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
+// guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
+// userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
+void patch_shared_cache_fast_svc() {
+  if (!g_cache.base) return;
+  each_cache_image([](uint64_t header, const char* name) {
+    if (strcmp(name, kCoreCryptoPath) == 0) note_corecrypto(header);
+  });
+  const bool need_udf_svc = !compat::caps().has_seccomp_trap;
+  code_sites::Sites sites;
+  find_code_sites(need_udf_svc, compat::caps().need_strip_hint_pauth(), &sites);
+
+  std::vector<std::pair<uint64_t, uint32_t>> word_patches;
+  word_patches.reserve(sites.words.size() + sites.svc.size());
+  for (const auto& w : sites.words) word_patches.emplace_back(w.addr, w.now);
+  size_t total_svc = 0, total_udf_svc = 0;
+  auto group = sites.svc.cbegin();
+  for (const uint32_t n : sites.groups) {
+    const std::vector<uint64_t> svc_sites(group, group + n);
+    group += n;
+    uint64_t tramp_len = vm::round_up(0x20 + svc_sites.size() * 24);
+    uint64_t tramp = alloc_trampoline_near(svc_sites.front(), svc_sites.back() + 4, tramp_len);
+    bool emitted = tramp && emit_svc_trampoline(tramp, tramp_len, svc_sites);
+    if (emitted) {
+      if (g_nro_ranges < kMaxRoRanges) {
+        g_ro_ranges[g_nro_ranges++] = {tramp, tramp + tramp_len};
+      } else {
+        g_cache_overflow = true;
+      }
+      for (size_t i = 0; i < svc_sites.size(); ++i) {
+        uint32_t b_insn = 0;
+        if (encode_b(svc_sites[i], tramp + 0x20 + i * 16, &b_insn)) {
+          word_patches.emplace_back(svc_sites[i], b_insn);
+          ++total_svc;
+        } else if (need_udf_svc) {
+          word_patches.emplace_back(svc_sites[i], compat::kSvcTrapUdf);
           ++total_udf_svc;
         }
+      }
+    } else if (need_udf_svc) {
+      for (uint64_t site : svc_sites) {
+        word_patches.emplace_back(site, compat::kSvcTrapUdf);
+        ++total_udf_svc;
       }
     }
   }
 
   patch_pages_words(word_patches);
-  ILOG(kLoad, "fast-svc: patched %zu svc + %zu udf-svc + %zu tpidr_el0 + %zu pac sites in shared cache",
-       total_svc, total_udf_svc, total_tpidr, total_pac);
+  if (log_on(Log::kLoad)) {
+    uint64_t sum = 0;  // the same for the same patches, whichever way they were found
+    for (const auto& [addr, word] : word_patches) sum = (sum ^ addr ^ (uint64_t{word} << 32)) * 0x100000001b3ull;
+    logf("fast-svc: patched %zu words + %zu svc + %zu udf-svc in shared cache (sum %016llx)", sites.words.size(),
+         total_svc, total_udf_svc, static_cast<unsigned long long>(sum));
+  }
 }
 
 }  // namespace
@@ -650,6 +730,8 @@ const char* known_path(uint64_t dev, uint64_t ino) {
       return g_known[i].path;
   return nullptr;
 }
+
+void keep_code_sites(const char* host_path) { g_code_sites_file = host_path; }
 
 const char* shared_cache_dir() {
   // iOS keeps the cache in the OS cryptex; watchOS keeps it on System; macOS uses System/Library/dyld.
@@ -693,6 +775,7 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
+  boot_stage("shared cache: files mapped");
   g_cache_metal = needs_metal();
   if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
@@ -706,7 +789,9 @@ void map_shared_cache(const char* guest_dir) {
     apply_cache_words(host, "idroid-cpu");
   }
   if (identity::phone()) set_counter_rate();
+  boot_stage("shared cache: prepared words");
   patch_shared_cache_fast_svc();
+  boot_stage("shared cache: patches written");
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
