@@ -590,8 +590,9 @@ process reads budget.conf beside ikernel.log once a second and logs "proc-budget
 Knobs: wait_app_ms, wait_vip_ms, wait_demand_ms, swap_answer_ms, swap_after_s, app_vip_s,
 served_vip_s, cooldown_base_ms, swap_core (0/1), left_apps (apps not in front for app_vip_s
 when another opens: 0 kept, 1 ended as jetsam would, 2 swapped out), app_first (1: for an
-app's own spawn, SpringBoard's messages do not keep a daemon), keep and spare (comma lists, "-" for none;
-spare: never shed, and their spawns make room as the app's do). budget.conf
+app's own spawn, SpringBoard's messages do not keep a daemon), keep, spare and boot (comma lists, "-" for
+none; spare: never shed, and their spawns make room as the app's do; boot: until the first app opens, started
+at the first message from anyone, and left alone for 20 s). budget.conf
 stays across boots until `budget reset`. Code changes still need a rebuild and a boot: every
 iOS process is a fork of launchd's process and runs the ikernel it booted with.
 

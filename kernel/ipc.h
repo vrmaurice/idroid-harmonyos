@@ -179,9 +179,31 @@ const LastSend& last_send();
 // `from_senders`: of those, how many one of the guest pids `senders` sent.
 int queued_at(const uint32_t* names, int n, int64_t* oldest_ns, const int32_t* senders = nullptr,
               int nsenders = 0, int* from_senders = nullptr);
+// Whether one of the messages waiting there blocks what the person waits on: the main thread of
+// SpringBoard, backboardd or an app opening sent it and waits for the reply, or a process answering
+// such a message did.
+// Returns the pid that sent it (0: none).
+int32_t blocking_at(const uint32_t* names, int n);
+// Task `task`, a process being started, is started for such a message from pid `asker`.
+void start_serving(int task, int32_t asker);
+// Around a sleep on a lock, a queue or a semaphore: if it is the main thread's, what the process's
+// other threads wait for at services holds the person up too.
+struct MainBlocked {
+  MainBlocked();
+  ~MainBlocked();
+  MainBlocked(const MainBlocked&) = delete;
+  MainBlocked& operator=(const MainBlocked&) = delete;
+  const bool on;
+};
+// Whether guest pid `pid` is answering such a message or was started for one, or has just answered.
+bool serves_blocking(int32_t pid);
+// When guest pid `pid` last sent a message to one of those the person waits on (0: never).
+int64_t vip_out_ns(int32_t pid);
 // Remembers `label` as the job whose service ports the calling task's receive rights `names` are
 // (launchd's watch ports at a spawn), for describe_unread_from.
 void note_job_ports(const uint32_t* names, int n, const char* label);
+// The job `label` now runs as guest pid `pid`.
+void note_job_started(const char* label, int32_t pid);
 // Messages queued since `since_ns` at the receive rights of guest pid `pid`, waiting to be read,
 // and when the oldest message of any age still unread there was queued (0: none).
 int waiting_for(int32_t pid, int64_t since_ns, int64_t* oldest_ns = nullptr, const int32_t* senders = nullptr,

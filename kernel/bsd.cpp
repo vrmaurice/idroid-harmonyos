@@ -1147,6 +1147,7 @@ Sys psynch_mutexwait(uint64_t m) {
       if (g->grants.compare_exchange_weak(v, v - 1)) return Sys::ok(0);
       continue;
     }
+    ipc::MainBlocked blocked;
     syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
     if (swap_abort_requested()) return Sys::fail(d::EINTR_);  // a freeze: trap.cpp rewinds it
   }
@@ -1212,6 +1213,7 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   // a shared one across processes reports one, which costs at most a needless wake).
   bool unfair = type == 2 || type == 4;
   if (type == 2) ulock_waiter_enter(addr);
+  ipc::MainBlocked blocked;
   long r = syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
                    static_cast<uint32_t>(value), tp, 0, 0);
   int err = r < 0 ? errno : 0;

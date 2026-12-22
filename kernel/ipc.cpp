@@ -75,6 +75,8 @@ struct Msg {
   int32_t sender_auid;                // audit user id at send time
   int32_t sender_asid;                // audit session id at send time
   int64_t sent_ns;                    // CLOCK_MONOTONIC when it was queued (the budget's demand)
+  bool blocking;                      // a thread the person waits on sent it and sleeps until the
+                                      // reply (note_wait)
   int32_t pd_holder_pid;              // MACH_NOTIFY_PORT_DESTROYED: who held the right (logs only;
                                       // the sender stays the kernel, pid 0 in the audit token)
 };
@@ -106,6 +108,7 @@ struct Port {
   Msg* interest_pending;      // latest change waiting for that reply
   bool interest_queued;       // a callback waits unread at the wake port: it says it all
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
+  uint32_t carried_to, carried_to_gen;  // in transit: the port whose queue has the message with it
   Msg* head;
   Msg* tail;
   uint32_t count;
@@ -164,6 +167,11 @@ struct Entry {
 constexpr uint32_t kMaxPorts = 1u << 16;
 constexpr uint32_t kMaxNames = 1u << 16;
 constexpr int kRing = 1024;
+// How long a process counts as answering a blocking message (note_wait): one that takes longer is
+// stuck, and its slot may serve better elsewhere. At 20 s, services that waited for others without a
+// slot were killed just before they answered, and began again for the same message (on the phone:
+// mobileactivationd, PerfPowerServices, installcoordinationd four times in one boot).
+constexpr int64_t kServingNs = 60000000000LL;
 
 struct Task {
   bool used;
@@ -193,6 +201,12 @@ struct Task {
   // When a process the person waits on (SpringBoard, backboardd, an app opening: vip_pids) last
   // sent it a message: the process budget swaps such a daemon out but does not kill it.
   int64_t vip_in_ns;
+  // When it took a blocking message (Msg::blocking) out of its queue, or was started for one, and
+  // from which pid: until it answers that pid, whatever it waits for in turn holds the person up as
+  // well. And when it last answered one.
+  int64_t serving_ns, served_ns;
+  int32_t serving_pid;
+  int64_t vip_out_ns;  // when it last sent a message to one of vip_pids (an answer, mostly)
 };
 
 // Registry entries that have one port each (an iPhone's registry has a few thousand).
@@ -210,10 +224,12 @@ struct Ipc {
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   int32_t vip_pids[12];  // set by the process budget (proc.cpp: boot_path_pids)
   int32_t nvip;
-  // The job whose service port each port is, as launchd passed it at a spawn (logs only: names
-  // the service a client waits on while launchd still holds its port). A ring, newest wins.
+  // The job whose service port each port is, as launchd passed it at a spawn (names the service a
+  // client waits on while launchd still holds its port), and the process last started for it: it
+  // takes the port over from launchd only when it checks in. A ring, newest wins.
   struct JobPort {
     uint32_t id;
+    int32_t pid;  // 0: none started yet
     char label[60];
   } job_ports[1024];
   uint32_t job_ports_next;
@@ -824,6 +840,12 @@ void enqueue(uint32_t id, Msg* m) {
         logf("ipc: msg id %#x from pid %d carries receive right of port %u to port %u (recv task %d, kind %d)",
              m->id, m->sender_pid, m->descs[i].port, id, p.recv_task, static_cast<int>(p.kind));
   }
+  for (uint32_t i = 0; i < m->ndesc; ++i) {
+    const Desc& d = m->descs[i];
+    if ((d.type != 0 && d.type != 4) || d.right != R_RECEIVE || !d.port || d.port == kDead) continue;
+    g->ports[d.port].carried_to = id;
+    g->ports[d.port].carried_to_gen = p.gen;
+  }
   m->next = nullptr;
   if (p.tail) p.tail->next = m;
   else p.head = m;
@@ -1104,6 +1126,147 @@ struct DeallocList {
     extra.clear();
   }
 };
+
+int64_t monotonic_ns() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+// Which messages hold the person up. SpringBoard's main thread asks one service after another at
+// boot (is the phone activated, which widgets are there) and draws nothing until each has answered,
+// while its other threads and other processes have a dozen requests that can wait; the process
+// budget (proc.cpp) has to know which is which. A message is `blocking` from when its sender goes to
+// sleep on the reply port it names, if that is the main thread of a process the person waits on
+// (vip_pids); or, in a process that is itself answering such a message, the thread that took it or
+// the main one (a service starts up there). Not any thread: PerfPowerServices has 40, and with all
+// they asked for marked, a dozen services held the person up and none could make room. The sleep decides,
+// not the send's options: XPC sends and receives in one trap or two, by the form of the call.
+
+// This thread's last message that names a reply port: where it went, and that port.
+struct SentFor {
+  uint32_t dest, dest_gen, reply;
+};
+thread_local SentFor t_sent_for = {0, 0, 0};
+// This thread took the blocking message its process is answering out of the queue.
+thread_local bool t_serving = false;
+
+bool is_vip(int32_t pid) {
+  const int nv = __atomic_load_n(&g->nvip, __ATOMIC_RELAXED);
+  for (int i = 0; i < nv && i < 12; ++i)
+    if (g->vip_pids[i] == pid) return true;
+  return false;
+}
+
+// Under the ipc lock, for a message about to be queued at port `dest_id` with right `right`. A
+// send-once right to the process whose blocking message this one took is the answer to it.
+void note_send(const Msg* m, uint32_t dest_id, uint8_t right) {
+  Task& me = g->tasks[g_task];
+  const Port& dp = g->ports[dest_id];
+  if (me.serving_ns && right == R_SEND_ONCE && dp.recv_task >= 0 && g->tasks[dp.recv_task].pid == me.serving_pid) {
+    me.serving_ns = 0;
+    me.served_ns = monotonic_ns();
+    t_serving = false;
+  }
+  if (dp.recv_task >= 0 && is_vip(g->tasks[dp.recv_task].pid)) me.vip_out_ns = monotonic_ns();
+  const uint32_t reply = m->reply_port == kDead ? 0 : m->reply_port;
+  t_sent_for = {reply ? dest_id : 0, dp.gen, reply};
+}
+
+// In a process the person waits on: what its threads other than the main one wait for (reply 0: a
+// free slot), and whether the main thread sleeps on a lock, a queue or a semaphore. What it waits
+// for there is another thread of its own, maybe one of these. (Not seen: a queue that waits for an
+// answer no thread sleeps for, as with installcoordinationd; the budget's `boot` list has those.)
+// Under the ipc lock.
+SentFor g_waits[32];
+int g_nwaits;  // slots ever used
+bool g_main_blocked;
+
+// Under the ipc lock: the message `sent` tells of holds the person up. Marks it, or whoever has it.
+void mark_blocking(const SentFor& sent) {
+  Task& me = g->tasks[g_task];
+  const int64_t now = monotonic_ns();
+  const uint32_t id = sent.reply;
+  Port& dp = g->ports[sent.dest];
+  if (!dp.used || !dp.alive || dp.gen != sent.dest_gen) return;
+  bool unread = false;
+  for (Msg* m = dp.head; m && !unread; m = m->next)
+    if (m->reply_port == id && m->sender_pid == me.pid) unread = m->blocking = true;
+  // The port of a new connection may still be in the message that brings it to the service.
+  const Port* at = &dp;
+  uint32_t at_id = sent.dest;
+  for (int depth = 0; at->recv_task < 0 && at->carried_to && depth < 3; ++depth) {
+    const Port& to = g->ports[at->carried_to];
+    if (!to.used || !to.alive || to.gen != at->carried_to_gen) return;
+    at_id = at->carried_to;
+    at = &to;
+  }
+  if (at->recv_task < 0 || at->recv_task == g_task) return;
+  Task* server = &g->tasks[at->recv_task];
+  if (unread && server->pid == 1) {
+    // launchd holds the ports of a service that does not run, or that has been started and has not
+    // checked in yet: chronod, asked 0.1 s after its start, was killed 57 s later without an answer.
+    server = nullptr;
+    for (const Ipc::JobPort& j : g->job_ports) {
+      if (j.id != at_id || !j.pid) continue;
+      for (uint32_t k = 0; k < g->task_hi; ++k)
+        if (g->tasks[k].used && g->tasks[k].pid == j.pid) server = &g->tasks[k];
+      break;
+    }
+    if (!server) return;
+  }
+  server->serving_ns = now;
+  server->serving_pid = me.pid;
+}
+
+// Under the ipc lock, for a thread about to sleep on port `id`, which has no message.
+void note_wait(uint32_t id) {
+  if (!t_sent_for.reply || t_sent_for.reply != id) return;
+  const SentFor sent = t_sent_for;
+  t_sent_for = {0, 0, 0};
+  const Task& me = g->tasks[g_task];
+  const bool vip = is_vip(me.pid), main = gettid() == getpid();
+  if (((main || t_serving) && me.serving_ns && monotonic_ns() - me.serving_ns < kServingNs) ||
+      (vip && (main || g_main_blocked))) {
+    mark_blocking(sent);
+  } else if (vip) {
+    int slot = 0;
+    while (slot < g_nwaits && g_waits[slot].reply && g_waits[slot].reply != id) ++slot;
+    if (slot == 32) return;
+    g_waits[slot] = sent;
+    g_nwaits = std::max(g_nwaits, slot + 1);
+  }
+}
+
+// Under the ipc lock: a message came at port `id`, or the wait there ended without one.
+void note_wait_over(uint32_t id) {
+  for (int i = 0; i < g_nwaits; ++i)
+    if (g_waits[i].reply == id) g_waits[i].reply = 0;
+}
+
+int32_t blocking_in(uint32_t id, int depth);
+
+// The sender (0: none) of a blocking message: `m`, or one at a port whose receive right `m` carries.
+// An XPC connection's first message brings the service such a port, and the requests are sent to
+// that port at once: until the service has read the first, they wait inside it.
+int32_t blocking_msg(const Msg* m, int depth) {
+  if (m->blocking) return m->sender_pid;
+  for (uint32_t i = 0; depth > 0 && i < m->ndesc; ++i) {
+    const Desc& d = m->descs[i];
+    if ((d.type != 0 && d.type != 4) || d.right != R_RECEIVE || !d.port || d.port == kDead) continue;
+    if (const int32_t from = blocking_in(d.port, depth - 1)) return from;
+  }
+  return 0;
+}
+
+// The same of the messages that wait at port `id`.
+int32_t blocking_in(uint32_t id, int depth) {
+  const Port& p = g->ports[id];
+  if (!p.used || !p.alive) return 0;
+  for (const Msg* m = p.head; m; m = m->next)
+    if (const int32_t from = blocking_msg(m, depth)) return from;
+  return 0;
+}
 
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
                     Msg** out, DeallocList* deallocs = nullptr) {
@@ -1411,6 +1574,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
   }
+  uint32_t wait_id = 0;
   while (true) {
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
@@ -1476,6 +1640,14 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           }
           *out_more = more;
         }
+        if (g_nwaits) note_wait_over(id);
+        const int32_t asker = blocking_msg(m, 2);
+        if (asker) {
+          t_serving = true;
+          Task& me = g->tasks[g_task];
+          me.serving_ns = monotonic_ns();
+          me.serving_pid = asker;
+        }
         meta = prepare_copyout_msg(m, id);
         *out_size = meta.size;
         got = m;
@@ -1483,6 +1655,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (out_more) *out_more = false;
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
+        note_wait(e->port);
+        wait_id = e->port;
         waitp_ptr = &waitp;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
@@ -1504,6 +1678,10 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       if (left <= 0) {
         waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
         if (out_more) *out_more = false;
+        if (g_nwaits) {
+          IpcHold h;
+          note_wait_over(wait_id);
+        }
         return MACH_RCV_TIMED_OUT;
       }
     }
@@ -1779,6 +1957,8 @@ int task_create_for_spawn(int32_t pid, int parent) {
 void become_task(int t) {
   // In a new process (after fork): this process is task t; helper threads restart.
   g_task = t;
+  g_nwaits = 0;
+  g_main_blocked = false;
   g_wakes = nullptr;
   g_gone_handles = nullptr;
   g_timer_started = false;
@@ -2139,7 +2319,23 @@ uint64_t semaphore_signal(uint32_t name, bool all) {
   return 0;
 }
 
+MainBlocked::MainBlocked() : on(g && gettid() == getpid()) {
+  if (!on) return;
+  IpcHold h;
+  g_main_blocked = true;
+  for (int i = 0; i < g_nwaits; ++i)
+    if (g_waits[i].reply) mark_blocking(g_waits[i]);
+  g_nwaits = 0;  // marked once is enough
+}
+
+MainBlocked::~MainBlocked() {
+  if (!on) return;
+  IpcHold h;
+  g_main_blocked = false;
+}
+
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
+  MainBlocked blocked;
   auto now = [] {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -2859,6 +3055,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
+            note_send(m, dest_id, right);
             enqueue(dest_id, m);
             const Port& dp = g->ports[dest_id];
             struct timespec ts;
@@ -2910,6 +3107,44 @@ bool sent_by(const Msg* m, const int32_t* senders, int nsenders) {
 }
 }  // namespace
 
+int32_t blocking_at(const uint32_t* names, int n) {
+  IpcHold h;
+  for (int i = 0; i < n; ++i) {
+    Entry* e = entry(names[i]);
+    if (!e || !e->recv || e->pset || g->ports[e->port].recv_task != g_task) continue;
+    if (const int32_t from = blocking_in(e->port, 2)) return from;
+  }
+  return 0;
+}
+
+void start_serving(int task, int32_t asker) {
+  IpcHold h;
+  g->tasks[task].serving_ns = monotonic_ns();
+  g->tasks[task].serving_pid = asker;
+}
+
+bool serves_blocking(int32_t pid) {
+  if (!g) return false;
+  const int64_t now = monotonic_ns();
+  IpcHold h;
+  for (uint32_t k = 0; k < kMaxTasks; ++k) {
+    const Task& t = g->tasks[k];
+    if (!t.used || t.pid != pid) continue;
+    if (t.serving_ns && now - t.serving_ns < kServingNs) return true;
+    // The next question often comes right behind the answer.
+    return t.served_ns && now - t.served_ns < 3000000000LL;
+  }
+  return false;
+}
+
+int64_t vip_out_ns(int32_t pid) {
+  if (!g) return 0;
+  IpcHold h;
+  for (uint32_t k = 0; k < g->task_hi; ++k)
+    if (g->tasks[k].used && g->tasks[k].pid == pid) return g->tasks[k].vip_out_ns;
+  return 0;
+}
+
 int queued_at(const uint32_t* names, int n, int64_t* oldest_ns, const int32_t* senders, int nsenders,
               int* from_senders) {
   IpcHold h;
@@ -2945,8 +3180,16 @@ void note_job_ports(const uint32_t* names, int n, const char* label) {
       }
     if (!slot) slot = &g->job_ports[g->job_ports_next++ % 1024];
     slot->id = e->port;
+    slot->pid = 0;
     snprintf(slot->label, sizeof slot->label, "%s", label);
   }
+}
+
+void note_job_started(const char* label, int32_t pid) {
+  if (!g || !label) return;
+  IpcHold h;
+  for (Ipc::JobPort& j : g->job_ports)
+    if (j.id && !strncmp(j.label, label, sizeof j.label - 1)) j.pid = pid;
 }
 
 // Under the ipc lock.

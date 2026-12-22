@@ -17,12 +17,15 @@
 #include <cstring>
 #include <ctime>
 
+#include "../../kernel/census.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
+#include "../../kernel/swap_in.h"
+#include "../../kernel/swap_record.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
@@ -78,6 +81,18 @@ int32_t audit_auid_of(int32_t) { return -1; }
 namespace gpu {
 void event_port_gone(uint64_t) {}
 }
+void Census::add(const char*, long long) {}
+bool swap_abort_requested() { return false; }
+namespace swapin {
+void wake_swapper() {}
+}
+namespace swaprec {
+void Writer::begin(uint32_t) {}
+void Writer::put(const void*, size_t) {}
+void Writer::end() {}
+bool Reader::open(uint32_t) { return false; }
+bool Reader::get(void*, size_t) { return false; }
+}  // namespace swaprec
 namespace memobj {
 void port_gone(uint64_t) {}
 void task_gone(int) {}
@@ -216,6 +231,72 @@ static void check_sem_rounds(int n, void (*then)(uint32_t sem), int success, int
   for (int i = 0; i < 100; ++i) bad += !sem_round(n, then, success, terminated);
   if (bad) fprintf(stderr, "%d of 100 rounds differ: ", bad);
   check(bad == 0, what);
+}
+
+// A message without a body to `dest`, by disposition `disp`, that names `reply` (0: none) for its
+// answer; with `wait`, waits 1 ms for one there: in the call that sends, or, as XPC's calls reach
+// ikernel, in one of its own (`g_two_calls`).
+static bool g_two_calls;
+static uint32_t g_wait_ms = 1;
+static void send_plain(uint32_t dest, uint32_t disp, uint32_t reply, bool wait) {
+  uint8_t msg[128] = {};
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = wait && !g_two_calls ? 1 | 2 | 0x100 : 1;
+  a.bits = disp | (reply ? 21u << 8 : 0);  // MAKE_SEND_ONCE
+  a.local = reply;
+  a.send_size = 24;
+  a.remote = dest;
+  a.id = 0x77;
+  a.buf = reinterpret_cast<uint64_t>(msg);
+  a.rcv_size = sizeof msg;
+  a.rcv_name = reply;
+  a.timeout_ms = g_wait_ms;
+  memcpy(msg, &a.bits, 4);
+  memcpy(msg + 4, &a.send_size, 4);
+  memcpy(msg + 8, &a.remote, 4);
+  memcpy(msg + 12, &a.local, 4);
+  memcpy(msg + 20, &a.id, 4);
+  uint64_t r = ipc::mach_msg(ctx, a);
+  if (wait && g_two_calls && r == 0) {
+    a.options = 2 | 0x100;
+    r = ipc::mach_msg(ctx, a);
+  }
+  if (r != (wait ? 0x10004003u /*MACH_RCV_TIMED_OUT*/ : 0u)) check(false, "send_plain");
+}
+
+// An XPC connection's first message to `dest`: it carries the receive right of `channel`, where the
+// connection's requests go.
+static void send_channel(uint32_t dest, uint32_t channel) {
+  uint8_t msg[24 + 4 + 12] = {};
+  trap::Ctx ctx{};
+  ipc::MsgArgs a{};
+  a.options = 1;
+  a.bits = 0x80000000u | 20;
+  a.send_size = sizeof msg;
+  a.remote = dest;
+  a.id = 0x78;
+  a.buf = reinterpret_cast<uint64_t>(msg);
+  const uint32_t ndesc = 1;
+  memcpy(msg, &a.bits, 4);
+  memcpy(msg + 4, &a.send_size, 4);
+  memcpy(msg + 8, &a.remote, 4);
+  memcpy(msg + 20, &a.id, 4);
+  memcpy(msg + 24, &ndesc, 4);
+  memcpy(msg + 28, &channel, 4);
+  msg[28 + 10] = 16;  // MOVE_RECEIVE; type 0: MACH_MSG_PORT_DESCRIPTOR
+  check(ipc::mach_msg(ctx, a) == 0, "send a connection's channel");
+}
+
+static void send_from_thread(uint32_t dest, uint32_t reply) {
+  struct Args { uint32_t dest, reply; } args{dest, reply};
+  pthread_t t;
+  if (pthread_create(&t, nullptr, [](void* p) -> void* {
+        const Args& x = *static_cast<Args*>(p);
+        send_plain(x.dest, 20, x.reply, true);
+        return nullptr;
+      }, &args) != 0) fatal("msgtest: no thread");
+  pthread_join(t, nullptr);
 }
 
 int main() {
@@ -419,6 +500,99 @@ int main() {
     check(fired && elapsed_ms < 160, "partial-suspend skew wakes on CLOCK_MONOTONIC bound");
     ipc::mk_timer_destroy(t1);
     ipc::mk_timer_destroy(t2);
+  }
+
+  // Which messages hold the person up (the process budget's `blocking`): those that the main
+  // thread of a process the person waits on sends and waits for, and those of a process answering
+  // one, until it has answered. Sender and receiver are this one process here.
+  for (const bool two_calls : {false, true}) {
+    g_two_calls = two_calls;
+    printf("-- sent and waited for in %s\n", two_calls ? "two calls" : "one call");
+    const int32_t me = getpid();
+    const uint32_t service = ipc::port_allocate(1), reply = ipc::port_allocate(1);
+    auto drain = [](uint32_t port) {
+      uint8_t rcv[128];
+      uint32_t osz = 0;
+      while (ipc::receive_into(port, 2 | 0x100, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) == 0) {}
+    };
+    check(!ipc::blocking_at(&service, 1), "no message: nothing blocks");
+    send_plain(service, 20, reply, true);
+    check(!ipc::blocking_at(&service, 1), "a process nobody waits on blocks nobody");
+    drain(service);
+    ipc::set_vip_pids(&me, 1);
+    send_plain(service, 20, reply, false);
+    check(!ipc::blocking_at(&service, 1), "a message without a wait does not block");
+    send_from_thread(service, reply);
+    check(!ipc::blocking_at(&service, 1), "another thread than the main one does not block");
+    drain(service);
+    check(!ipc::serves_blocking(me), "none received: serves none");
+    ipc::start_serving(ipc::current_task(), me);
+    check(ipc::serves_blocking(me), "started for one: serves it before it has read it");
+    ipc::set_vip_pids(nullptr, 0);
+    send_plain(service, 20, reply, true);
+    check(ipc::blocking_at(&service, 1) == me, "and what its main thread waits for blocks too");
+    ipc::set_vip_pids(&me, 1);
+    drain(service);
+    send_plain(reply, 21, 0, false);
+    drain(reply);
+    send_plain(service, 20, reply, true);
+    check(ipc::blocking_at(&service, 1), "the main thread's wait blocks");
+    drain(service);
+    check(!ipc::blocking_at(&service, 1), "received: no longer waiting there");
+    check(ipc::serves_blocking(me), "received: serves it");
+    send_from_thread(service, reply);
+    check(!ipc::blocking_at(&service, 1), "a thread of its server that did not take it does not block");
+    drain(service);
+    ipc::set_vip_pids(nullptr, 0);
+    send_plain(service, 20, reply, true);
+    check(ipc::blocking_at(&service, 1), "what the thread that took it waits for blocks too");
+    ipc::set_vip_pids(&me, 1);
+    drain(service);
+    send_plain(reply, 21, 0, false);  // MAKE_SEND_ONCE: the answer
+    drain(reply);
+    send_from_thread(service, reply);
+    check(!ipc::blocking_at(&service, 1), "answered: its waits block nobody any more");
+    check(ipc::serves_blocking(me), "answered just now: kept for the next question");
+    check(!ipc::serves_blocking(me + 1), "another process serves none");
+    drain(service);
+    usleep(3100000);  // "answered just now" is over
+    check(!ipc::serves_blocking(me), "answered a while ago: no longer kept");
+    // The main thread waits for a lock whose holder waits for a service.
+    pthread_t holder;
+    static uint32_t ask[2];
+    ask[0] = service, ask[1] = reply;
+    g_wait_ms = 300;
+    if (pthread_create(&holder, nullptr, [](void*) -> void* {
+          send_plain(ask[0], 20, ask[1], true);
+          return nullptr;
+        }, nullptr) != 0) fatal("msgtest: no thread");
+    usleep(100000);
+    check(!ipc::blocking_at(&service, 1), "another thread waits, the main one runs: does not block");
+    ipc::semaphore_wait(ipc::semaphore_create(0), 50000000);
+    check(ipc::blocking_at(&service, 1) == me, "the main one sleeps on a semaphore meanwhile: blocks");
+    pthread_join(holder, nullptr);
+    g_wait_ms = 1;
+    drain(service);
+    send_plain(reply, 21, 0, false);
+    drain(reply);
+    send_from_thread(service, reply);
+    ipc::semaphore_wait(ipc::semaphore_create(0), 1000000);
+    check(!ipc::blocking_at(&service, 1), "the other thread's wait is over before: does not block");
+    drain(service);
+
+    const uint32_t channel = ipc::port_allocate(1);
+    check(ipc::port_insert_right(channel, channel, 20) == 0, "a send right to the channel");
+    send_channel(service, channel);
+    check(!ipc::blocking_at(&service, 1), "a new connection alone does not block");
+    send_plain(channel, 19, reply, true);  // COPY_SEND: this process no longer receives there
+    check(ipc::blocking_at(&service, 1), "a request on a connection the service has not read yet blocks");
+    drain(service);
+    check(ipc::serves_blocking(me), "and is served once the connection is read");
+    drain(channel);
+    send_plain(reply, 21, 0, false);
+    drain(reply);
+    ipc::set_vip_pids(nullptr, 0);
+    usleep(3100000);
   }
 
   if (failures) {

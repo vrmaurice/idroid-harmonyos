@@ -1460,7 +1460,10 @@ int apply_workloop(int kq, const Kev& c, bool abortable = false) {
       while (mine() && !g_knotes[i].wl_woken) {
         uint32_t seq = g_wl_seq[i].load(std::memory_order_acquire);
         temp_unlock();
-        futex_call(&g_wl_seq[i], FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
+        {
+          ipc::MainBlocked blocked;
+          futex_call(&g_wl_seq[i], FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
+        }
         g_lock.lock();
         if (th && swap_abort_requested() && mine() && !g_knotes[i].wl_woken) {
           --g_wl_waiters[i];
