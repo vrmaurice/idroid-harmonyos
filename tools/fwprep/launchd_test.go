@@ -1960,8 +1960,14 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	}
 	cache := filepath.Join(xpc, "launchd.plist")
 	const ppsKey = "/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist"
+	const nanoKey = "/System/Library/LaunchDaemons/com.apple.nanoregistryd.plist"
 	orig := map[string]any{
 		"LaunchDaemons": map[string]any{
+			nanoKey: map[string]any{
+				"Label":        "com.apple.nanoregistryd",
+				"RunAtLoad":    true,
+				"MachServices": map[string]any{"com.apple.nanoregistry.xpc": true},
+			},
 			"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist": map[string]any{
 				"Label":     "com.apple.SpringBoard",
 				"RunAtLoad": true,
@@ -2038,6 +2044,10 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	ch := lds["/System/Library/LaunchDaemons/com.apple.chronod.plist"].(map[string]any)
 	if ch["RunAtLoad"] != true {
 		t.Fatalf("constrained mode stripped chronod RunAtLoad: %#v", ch)
+	}
+	nano, _ := lds[nanoKey].(map[string]any)
+	if nano["MachServices"] == nil || nano["RunAtLoad"] != nil {
+		t.Fatalf("constrained mode does not have nanoregistryd on demand: %#v", nano)
 	}
 	if lds[ppsKey] != nil {
 		t.Fatalf("constrained mode kept PerfPowerServices: %#v", lds[ppsKey])

@@ -427,8 +427,11 @@ var launchdConstrainedDeferLabels = map[string]bool{
 // `-constrained-procs` to eliminate repeated on-demand respawn churn against the
 // 32-process host ceiling. Daemons whose clients retry-loop on bootstrap_look_up
 // (bluetoothd, wifid, biometrickitd, audiomxd) are intentionally left enabled on-demand.
+// So are nanoregistryd and liveactivitiesd, which this list had at first (launchdReenabledLabels
+// has what needs them): without the former tccd and mobiletimerd hung in NanoRegistry from their
+// start on, and the Clock's messages to mobiletimerd lay unread for an hour.
 var launchdConstrainedDisabledLabels = []string{
-	"com.apple.nanoregistryd",
+	// Next to nanoregistryd (above) it never had a slot, and the Clock's timers work without it.
 	"com.apple.nanoregistrylaunchd",
 	"com.apple.dasd",
 	"com.apple.BookDataStore",
@@ -440,7 +443,6 @@ var launchdConstrainedDisabledLabels = []string{
 	"com.apple.appprotectiond",
 	"com.apple.cameracaptured",
 	"com.apple.donotdisturbd",
-	"com.apple.liveactivitiesd",
 	"com.apple.mediaremoted",
 	"com.apple.symptomsd-diag",
 	// On-demand daemons whose clients keep asking for them all through boot, which on a
@@ -472,9 +474,13 @@ var launchdConstrainedDisabledLabels = []string{
 	// request, so with no slot for it they stood still behind it: runningboardd, which starts the
 	// apps, for 29 and 36 s while Notes was being opened (a phone, two boots of two).
 	"com.apple.PerfPowerServices",
+	// AirPlay. mediaplaybackd asks it for its routes in a synchronous request before it plays anything,
+	// and with no slot for it a timer's alert stayed silent (a phone). There are no receivers to find:
+	// mDNSResponder does not run here.
+	"com.apple.airplayd",
 }
 
-const launchdConstrainedStampSuffix = "constrained-v7\n"
+const launchdConstrainedStampSuffix = "constrained-v10\n"
 
 func launchdPruneStamp(constrainedProcs bool) string {
 	if constrainedProcs {
