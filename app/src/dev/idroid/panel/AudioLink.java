@@ -188,6 +188,7 @@ final class AudioLink {
                                 playing = rate;
                             }
                             trackActive = false;
+                            mark("speaker stops");
                             latencyMs = 0;
                             written = 0;
                             played = 0;
@@ -218,6 +219,7 @@ final class AudioLink {
                         latencyMs = clampSyncMs(halLatencyMs + target * 1000 / rate);
                         track.play();
                         trackActive = true;
+                        mark("speaker plays");  // Android's own log of it is gone minutes later
                         int w = writeFully(track, buf, usable);
                         written += w / frame;
                         level = target;
@@ -283,6 +285,11 @@ final class AudioLink {
                 return;
             }
         }
+    }
+
+    /** One line in ikernel.log: when iOS's sound started and ended. */
+    private static void mark(String what) {
+        Kernel.mark(Kernel.stats, android.os.SystemClock.elapsedRealtime(), what);
     }
 
     private static int writeFully(AudioTrack track, byte[] samples, int length) throws IOException {

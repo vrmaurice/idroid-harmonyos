@@ -305,6 +305,7 @@ final class DevLink {
                     else if (cmd.equals("home") && a instanceof MainActivity) a.runOnUiThread(((MainActivity) a)::pressHome);
                     else if (cmd.startsWith("tap ") && a instanceof MainActivity) tap((MainActivity) a, cmd.substring(4).trim());
                     else if (cmd.startsWith("budget ")) tuneBudget(a, cmd.substring(7).trim());
+                    else if (cmd.startsWith("args ")) kernelArgs(a, cmd.substring(5).trim());
                     else if (cmd.startsWith("restart ")) LogShare.signalNamed(cmd.substring(8).trim(), 9);
                     // kDumpSignal (SIGPWR): the process logs every guest thread's frames.
                     else if (cmd.startsWith("dump ")) LogShare.signalNamed(cmd.substring(5).trim(), 30);
@@ -363,6 +364,23 @@ final class DevLink {
             return;
         }
         if (!tmp.renameTo(conf)) Log.w(TAG, "devlink: cannot replace " + conf);
+    }
+
+    /**
+     * ikernel.args (Kernel.lines), options for ikernel from the next boot on: the words of args,
+     * one a line. "reset" removes the file.
+     */
+    static void kernelArgs(Context c, String args) {
+        File f = new File(Kernel.home(c), "ikernel.args");
+        if (args.equals("reset")) {
+            if (!f.delete() && f.exists()) Log.w(TAG, "devlink: cannot remove " + f);
+            return;
+        }
+        try (FileOutputStream o = new FileOutputStream(f)) {
+            o.write((String.join("\n", args.split("\\s+")) + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "devlink: cannot write " + f + ": " + e);
+        }
     }
 
     /** After an update installed through the link: iDroid opens again, booting iOS. */

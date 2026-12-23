@@ -917,8 +917,11 @@ public final class MainActivity extends Activity {
                     // anywhere: a boot stuck at the logo still wants its logs. The button goes
                     // when iOS's screen is touched (someone is using it), and comes back after
                     // 20 s without a touch while this boot is watched, in case that was the logo.
+                    // Not once the Home Screen has been up: they lay over iOS's own buttons there
+                    // (the Clock's +, the title of its alert), and took the taps meant for those.
                     long touched = panel.lastGuestTouch();
-                    boolean inUse = touched > 0 && android.os.SystemClock.uptimeMillis() - touched < 20_000;
+                    boolean inUse = touched > 0 && (HomeReady.isSince(app, 0)
+                            || android.os.SystemClock.uptimeMillis() - touched < 20_000);
                     runOnUiThread(() -> {
                         if (bootLogsButton == null) return;
                         int want = inUse ? View.GONE : View.VISIBLE;

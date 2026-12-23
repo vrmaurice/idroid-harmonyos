@@ -26,12 +26,15 @@ this end asks of it.
       Sets the process budget's knobs while iOS runs (budget.conf, read once a second; see
       docs/process-swapping-plan.md "Tuning the budget live"), then prints the values in
       effect from the live log. "reset": the defaults.
+  scripts/devlink.py args -- ARG ... | reset
+      Options for ikernel from the next boot on (files/ikernel.args), no spaces within one.
+      What programs log with os_log: --only NAME,NAME --log trap --guest-env OS_ACTIVITY_DT_MODE=1
   scripts/devlink.py restart NAME
       SIGKILLs the processes whose name contains NAME; launchd starts them again as needed.
   scripts/devlink.py dump NAME
       The processes whose name contains NAME log every thread's frames to ikernel.log.
   scripts/devlink.py tap X Y
-      One tap on iOS's screen at X, Y (each 0..1); the app notes it in ikernel.log ("app: tap").
+      One tap on iOS's screen at X, Y (each 0..1, without the black sides `shot` shows); the app notes it in ikernel.log ("app: tap").
   scripts/devlink.py open NAME [--shot-after S]
       Home, then a tap on NAME's Home Screen icon (ICONS: the stock first page). With
       --shot-after, a screenshot S seconds later. scripts/boot-times.py times the opening.
@@ -266,6 +269,11 @@ def budget(args):
     return 1
 
 
+def kernel_args(args):
+    ask("args " + " ".join(args.words))
+    print("devlink: ikernel.args %s (from the next boot on)" % ("taken" if taken() else "not taken (is the app open?)"))
+
+
 def restart(args):
     ask("restart " + args.name)
     print("devlink: restart of *%s* %s" % (args.name, "taken" if taken() else "not taken (is the app open?)"))
@@ -278,8 +286,8 @@ def dump(args):
 
 # The stock first Home Screen page (APK 556 on the VDE-AL10): icon centres, 0..1 of the screen,
 # from a 1320x2120 screenshot. Rows at y 740, 987, 1233, 1480 and the dock at 1967; columns at
-# x 320, 546, 772, 998.
-_COLS = [320 / 1320, 546 / 1320, 772 / 1320, 998 / 1320]
+# x 320, 546, 772, 998, of which iOS's screen is 170 to 1150 (a tap's X is measured on it).
+_COLS = [(x - 170) / 980 for x in (320, 546, 772, 998)]
 _ROWS = [740 / 2120, 987 / 2120, 1233 / 2120, 1480 / 2120, 1967 / 2120]
 _GRID = [["FaceTime", "Calendar", "Photos", "Camera"],
          ["Mail", "Notes", "Clock", "Maps"],
@@ -374,6 +382,8 @@ def main():
     sub.add_parser("home")
     b = sub.add_parser("budget")
     b.add_argument("settings", nargs="+", help="KEY=VALUE ... or reset")
+    ka = sub.add_parser("args")
+    ka.add_argument("words", nargs="+", help="ikernel's options (after --), or reset")
     r = sub.add_parser("restart")
     r.add_argument("name", help="SIGKILL the processes whose name contains this")
     tp = sub.add_parser("tap")
@@ -387,7 +397,7 @@ def main():
     u = sub.add_parser("push")
     u.add_argument("--apk", default=os.path.join(ROOT, "build", "apk", "idroid.apk"))
     args = p.parse_args()
-    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill, "swap": swap, "home": home, "budget": budget, "restart": restart, "dump": dump, "tap": tap, "open": open_app}[args.what](args) or 0
+    return {"serve": serve, "logs": logs, "update": update, "shot": shot, "push": push, "probe": probe, "drill": drill, "swap": swap, "home": home, "budget": budget, "args": kernel_args, "restart": restart, "dump": dump, "tap": tap, "open": open_app}[args.what](args) or 0
 
 
 if __name__ == "__main__":
