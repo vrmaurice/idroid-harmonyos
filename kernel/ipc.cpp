@@ -29,6 +29,8 @@
 #include "shm.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::ipc {
 namespace {
 
@@ -201,6 +203,7 @@ struct Task {
   // When a process the person waits on (SpringBoard, backboardd, an app opening: vip_pids) last
   // sent it a message: the process budget swaps such a daemon out but does not kill it.
   int64_t vip_in_ns;
+  int64_t event_in_ns;  // when launchd or UserEventAgent last sent it one (an event it subscribed to)
   // When it took a blocking message (Msg::blocking) out of its queue, or was started for one, and
   // from which pid: until it answers that pid, whatever it waits for in turn holds the person up as
   // well. And when it last answered one.
@@ -795,6 +798,10 @@ void enqueue(uint32_t id, Msg* m) {
     }
     tk.last_in_ns = now;
     ++tk.msgs_in;
+    // Not launchd's replies, which every lookup brings.
+    if (m->dest_right != R_SEND_ONCE &&
+        (m->sender_pid == 1 || (m->sender_pid > 0 && std::string_view(g_exe_path) == "/usr/libexec/UserEventAgent")))
+      tk.event_in_ns = now;
     const int nv = __atomic_load_n(&g->nvip, __ATOMIC_RELAXED);
     for (int i = 0; i < nv && i < 12 && m->sender_pid > 0; ++i)
       if (g->vip_pids[i] == m->sender_pid) tk.vip_in_ns = now;
@@ -1986,6 +1993,13 @@ int64_t vip_in_ns(int32_t pid) {
   if (!g) return 0;
   for (uint32_t k = 0; k < kMaxTasks; ++k)
     if (g->tasks[k].used && g->tasks[k].pid == pid) return g->tasks[k].vip_in_ns;
+  return 0;
+}
+
+int64_t event_in_ns(int32_t pid) {
+  if (!g) return 0;
+  for (uint32_t k = 0; k < kMaxTasks; ++k)
+    if (g->tasks[k].used && g->tasks[k].pid == pid) return g->tasks[k].event_in_ns;
   return 0;
 }
 

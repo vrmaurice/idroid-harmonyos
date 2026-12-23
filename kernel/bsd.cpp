@@ -2239,7 +2239,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // of wall clock to show its first scene. Under the host's process cap the services an
         // app needs at launch often wait for a slot that long, so the app would never open.
         // As under a debugger, the watchdog is not enforced; any other reason ends the process.
-        if (a[1] == 10 && a[2] == 0x8badf00dULL) {
+        // Nor does ClockAngel, which draws the Clock's alerts, keep running: SpringBoard starts it afresh for
+        // the next one, but asked the one RunningBoard had given up, and no alert showed (2 timers of 2).
+        if (a[1] == 10 && a[2] == 0x8badf00dULL && !proc::is_named(static_cast<int32_t>(a[0]), "ClockAngel")) {
           logf("ikernel: terminate_with_payload: watchdog not enforced: pid %d keeps running",
                static_cast<int32_t>(a[0]));
           char unread[2048];

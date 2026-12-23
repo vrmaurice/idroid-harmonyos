@@ -48,6 +48,7 @@ void set_vip_pids(const int32_t* pids, int n);
 int describe_unread_from(int32_t pid, char* out, size_t cap, int32_t* rpids = nullptr, int* nrpids = nullptr,
                          int rcap = 0);
 int64_t vip_in_ns(int32_t pid);
+int64_t event_in_ns(int32_t pid);  // when launchd or UserEventAgent last sent it a message (0: never)
 void task_set_wanted(int t);
 uint64_t task_next_timer(int t);
 // A late reaper must not destroy another process that reused the slot.
