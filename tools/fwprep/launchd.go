@@ -485,19 +485,24 @@ var launchdConstrainedDisabledLabels = []string{
 // 3): one put off for want of a slot, or ended a moment before it was asked for, held the sound back
 // that long, and most rings had one or two (6 rings on a phone, the sound 12 to 30 s late). Not
 // mobiletimerd: it runs by then, and is asked for all through the boot, where it was tried 14 to 32 times.
+//
+// And what an app asks as it opens: fontservicesd was put off just after the tap in 24 launches of 48, and
+// Settings, with it and iconservicesagent put off, showed nothing for 22 s.
 var launchdConstrainedRetryLabels = map[string]bool{
-	"com.apple.biometrickitd.pearl":      true,
-	"com.apple.containermanagerd.system": true,
-	"com.apple.itunesstored":             true,
-	"com.apple.linkd":                    true,
-	"com.apple.liveactivitiesd":          true,
-	"com.apple.mediaparserd":             true,
-	"com.apple.mediaplaybackd":           true,
+	"com.apple.biometrickitd.pearl":            true,
+	"com.apple.containermanagerd.system":       true,
+	"com.apple.fontservicesd":                  true,
+	"com.apple.iconservices.iconservicesagent": true,
+	"com.apple.itunesstored":                   true,
+	"com.apple.linkd":                          true,
+	"com.apple.liveactivitiesd":                true,
+	"com.apple.mediaparserd":                   true,
+	"com.apple.mediaplaybackd":                 true,
 }
 
 const launchdConstrainedRetrySeconds = 2
 
-const launchdConstrainedStampSuffix = "constrained-v13\n"
+const launchdConstrainedStampSuffix = "constrained-v14\n"
 
 func launchdPruneStamp(constrainedProcs bool) string {
 	if constrainedProcs {
