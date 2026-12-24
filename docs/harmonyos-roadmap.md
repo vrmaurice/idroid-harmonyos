@@ -162,13 +162,13 @@ To do:
 - [ ] **Next: the launches that still fail** (2 of 28 on 579). Photos: manageddeviced had been put off for 10 s when the tap
       came. It is shed as idle again and again (tier 0), and SpringBoard asks for it at once. Clock: its process was never
       started, with manageddeviced running since 5 s before the tap; cause unknown, take a dump of SpringBoard and runningboardd.
-- [ ] Clock's timers and alarms (APKs 583 to 613). nanoregistryd and liveactivitiesd were on fwprep's disabled list, and
+- [x] Clock's timers and alarms (APKs 583 to 620). nanoregistryd and liveactivitiesd were on fwprep's disabled list, and
       mobiletimerd never answered without them. With both on:
   - Alert: 6 of 6 on 609, 4 of 4 on 610 and 6 of 6 on 613, timers and alarms on the Home Screen, and its X closes it. ClockAngel draws
     one only when started afresh, so it is ended, never swapped out, and RunningBoard's watchdog is enforced for it alone. mobiletimerd
     gets its event 10 s before the time: ClockAngel left from before ends then, and 4 slots are made free (`make_alarm_room`).
-  - **Sound: 6 of 6 on 613** (2 boots, 4 timers and 2 alarms, 2026-12-23), without a break until the X. It is late: 12 to 20 s after the
-    timer's end, 23 and 30 s after an alarm's alert. Before: none in 6 on 609, none in 4 on 610, 1 in 3 on 611, none in 8 on 612.
+  - **Sound: 11 of 11 on 620** (4 boots, 8 timers and 3 alarms, 2026-12-23), 1.4 to 12.6 s after the time, 7.9 s in the middle one. On 613
+    6 of 6, but 12 to 30 s late. Before: none in 6 on 609, none in 4 on 610, 1 in 3 on 611, none in 8 on 612.
   - Why it was silent: ToneLibrary, in SpringBoard, asks AttentionAwareness before it has the player start whether someone looks at the
     phone; backboardd asks biometrickitd for it. That was not among the programs an alarm may start (`kAlarmAskedPrograms`), so the
     slots kept for the alarm were refused to it, and no log line said so (now: "waits until the alarm has rung"). The player was loaded
@@ -177,7 +177,18 @@ To do:
   - Found on the way: containermanagerd_system's job label ends in `.system`, so its name in the list never matched a start; mediaparserd,
     swapped out, had no place for 32 s when a player just started asked for it; audiomxd waits for bluetoothd before it plays.
   - ikernel.log has the sound (`app: speaker plays`, `speaker stops`); logcat reaches back a few minutes only.
-  - Still to do: ring sooner. The player and its parser are put off for 10 s in some rings.
+  - What the 12 to 30 s were (2026-12-23, APKs 614 to 620). launchd starts a job again only `ThrottleInterval` seconds after its last
+    start, 10 by default, so each program of the chain that was put off, or ended a moment before it was asked for, cost 10 s:
+    - fwprep gives the alarm's daemons 2 s (`launchdConstrainedRetryLabels`). Not mobiletimerd: tried 14 to 32 times a boot with it. XPC
+      services inside frameworks (PowerLog's, mediaaccessibilityd, AudioConverterService) are not in the job cache and keep their 10 s.
+    - The keyboard and the wallpaper (InputUI, PosterBoard) refuse a swap-out for a moment's reason and were then not asked for 5 minutes:
+      with both out the sound came at 4 to 9 s, with one in at 18 s or never. Asked again after 1.5 s while an alarm rings.
+    - The slots kept for the alarm went to the Home Screen's widgets (started every 2 to 3 s), wifid and what was swapped in again.
+    - biometrickitd and containermanagerd_system were ended or swapped out for room just before they were needed: they stay.
+    - Waiting longer for a slot does not help (3 s, 615): launchd answers nobody meanwhile. Only the last program does.
+  - Two more ways to stay silent, both found on the way: AudioConverterService put off for 10 s has audiomxd abort (`_ReportRPCTimeout`;
+    1 ring in 2 on 615, 2 in 5 on 616), and containermanagerd_system, wanted by linkd alone, had no place all through a ring (1 in 11 on 619).
+  - Left: about 14 slots besides the 16 programs always there, for some 15 the alert and its sound need one after another.
   - airplayd is off: mediaplaybackd asks it before it plays, and there is nothing for it to find.
   - iDroid's Settings and Share logs buttons no longer come back over iOS once the Home Screen was up and iOS was touched. They
     covered the Clock's + button.
@@ -186,19 +197,20 @@ To do:
       for 108 s. Since 608 only an event 10 s or more after mobiletimerd's start counts, and usermanagerd and containermanagerd stay. (Not
       nanoregistryd, suspected first.)
 
-      | On screen 22 s after the tap | 579 | 606 | 607 | 608 and 610 | 613 |
-      | --- | --- | --- | --- | --- | --- |
-      | Settings | 7 of 7 | 3 of 3 | 2 of 3 | 5 of 6 | 3 of 3 |
-      | Notes | 7 of 7 | 1 of 3 | 0 of 3 | 5 of 6 | 3 of 3 |
-      | Clock | 6 of 7 | 3 of 3 | 1 of 3 | 6 of 6 | 3 of 3 |
-      | Photos | 6 of 7 | 3 of 3 | 2 of 3 | 5 of 6 | 3 of 3 |
-      | Home Screen (s) | 34 to 69 | 65 to 136 | 45 to 102 | 27 to 143 | 41 to 110 |
+      | On screen 22 s after the tap | 579 | 606 | 607 | 608 and 610 | 613 | 620 |
+      | --- | --- | --- | --- | --- | --- | --- |
+      | Settings | 7 of 7 | 3 of 3 | 2 of 3 | 5 of 6 | 3 of 3 | 3 of 3 |
+      | Notes | 7 of 7 | 1 of 3 | 0 of 3 | 5 of 6 | 3 of 3 | 3 of 3 |
+      | Clock | 6 of 7 | 3 of 3 | 1 of 3 | 6 of 6 | 3 of 3 | 3 of 3 |
+      | Photos | 6 of 7 | 3 of 3 | 2 of 3 | 5 of 6 | 3 of 3 | 3 of 3 |
+      | Home Screen (s) | 34 to 69 | 65 to 136 | 45 to 102 | 27 to 143 | 41 to 110 | 46 to 128 |
 
 - [ ] **Next:** manageddeviced, which SpringBoard asks at each app launch, is ended 2 to 13 s after its start, then put off for 10 s:
       Settings and Notes did not open in the first boot of 610. And the boot is still slower than on 579: nanoregistryd is put off 6 to 13
       times in most boots.
-      On 613 Clock's list was still empty 22 s after the tap in one boot of 3. And in one boot of the timer test (Home Screen at 48 s) Clock
-      did not open in three taps: it waited for sleepd, which had no slot, with many of the boot's services still waiting. No alarm was near.
+      On 613 and on 620 Clock's list was still empty 22 s after the tap in one boot of 3. And in one boot of the timer test (Home Screen at 48 s) Clock
+      did not open in three taps: it waited for sleepd, which had no slot, with many of the boot's services still waiting. No alarm was near. Again
+      on 617 (1 boot of 4): sleepd was ended 2 s after its start.
 - [x] A boot could hang for good 2 s in, with launchd alone (576, one boot of about 180). Confirmed on the phone: a branch
       to a pointer whose signature has bits 48-54 clear (7 bits, 1 in 128) faults, and HongMeng looks the address up without
       its top byte, finds it mapped, counts a minor fault and retries it for good, with no SIGSEGV (`ikernel --probe-host`,
@@ -342,6 +354,7 @@ Done when Goal 2 holds.
 
 ## Log
 
+- 2026-12-23: APKs 614 to 620 on the phone: the Clock's sound comes 1.4 to 12.6 s after the time (613: 12 to 30 s), 11 of 11 on 620.
 - 2026-12-23: APKs 610 to 613 on the phone: Clock's timers and alarms sound (613: 6 of 6, 610: none in 4). The alarm waited for
   Face ID's daemon, which was refused a slot.
 - 2026-12-22: APKs 583 to 610 on the phone: Clock's timers and alarms show their alert (609: 6 of 6); the sound is late or missing.
