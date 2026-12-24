@@ -205,12 +205,27 @@ To do:
       | Photos | 6 of 7 | 3 of 3 | 2 of 3 | 5 of 6 | 3 of 3 | 3 of 3 |
       | Home Screen (s) | 34 to 69 | 65 to 136 | 45 to 102 | 27 to 143 | 41 to 110 | 46 to 128 |
 
-- [ ] **Next:** manageddeviced, which SpringBoard asks at each app launch, is ended 2 to 13 s after its start, then put off for 10 s:
-      Settings and Notes did not open in the first boot of 610. And the boot is still slower than on 579: nanoregistryd is put off 6 to 13
-      times in most boots.
-      On 613 and on 620 Clock's list was still empty 22 s after the tap in one boot of 3. And in one boot of the timer test (Home Screen at 48 s) Clock
-      did not open in three taps: it waited for sleepd, which had no slot, with many of the boot's services still waiting. No alarm was near. Again
-      on 617 (1 boot of 4): sleepd was ended 2 s after its start.
+- [x] manageddeviced, which SpringBoard asks at each app launch, was ended 2 to 13 s after its start, then put off for 10 s (APK 621,
+      2026-12-24). A program swapped in again counts its age from its return, and one younger than 15 s was not asked to swap out but
+      killed: about 14 a boot, seconds after someone had wanted them back. Such a one is now swapped out again, and manageddeviced is
+      never ended for room. What the swapper itself makes room with is still killed (3 to 6 a boot).
+
+      | Mean of a boot, four apps opened | 617 and 620 (6 boots) | 621 (5 boots) |
+      | --- | --- | --- |
+      | manageddeviced ended | 4.5 | 0 |
+      | manageddeviced put off | 2.8 | 0.2 |
+      | Ended within 15 s of a swap-in, all programs | 14 | 4 |
+      | Spawns put off, all programs | 918 | 713 |
+      | Home Screen (s) | 60 to 187 | 47 to 111 |
+
+      Settings, Notes and Clock opened in 5 boots of 5, Photos in 4. Timers sound as before (4 of 4, 4.8 to 9.0 s after the time).
+- [ ] **Next:** the other services SpringBoard waits for at a launch. Photos (621, boot 3): mobileactivationd was ended 2 s after its
+      start, 3 s before the tap, for a swap-in, and SpringBoard waited 6 s for it, then for bluetoothd, put off meanwhile. After the
+      Home Screen it waits longest for bluetoothd and wifid (11 boots of 617 to 621: 67 and 78 times, 432 and 376 s in all), nearly
+      each time ended less than 30 s before. nanoregistryd is put off 6 to 13 times in most boots.
+- [ ] Clock's list was still empty 22 s after the tap in one boot of 3 on 613 and on 620 (none of 5 on 621). And in one boot of the timer
+      test (Home Screen at 48 s) Clock did not open in three taps: it waited for sleepd, which had no slot, with many of the boot's
+      services still waiting. No alarm was near. Again on 617 (1 boot of 4): sleepd was ended 2 s after its start.
 - [x] A boot could hang for good 2 s in, with launchd alone (576, one boot of about 180). Confirmed on the phone: a branch
       to a pointer whose signature has bits 48-54 clear (7 bits, 1 in 128) faults, and HongMeng looks the address up without
       its top byte, finds it mapped, counts a minor fault and retries it for good, with no SIGSEGV (`ikernel --probe-host`,
@@ -354,6 +369,8 @@ Done when Goal 2 holds.
 
 ## Log
 
+- 2026-12-24: APK 621 on the phone: what was swapped in again is no longer killed for room, manageddeviced never; 19 of 20 app
+  launches, Home Screen at 47 to 111 s.
 - 2026-12-23: APKs 614 to 620 on the phone: the Clock's sound comes 1.4 to 12.6 s after the time (613: 12 to 30 s), 11 of 11 on 620.
 - 2026-12-23: APKs 610 to 613 on the phone: Clock's timers and alarms sound (613: 6 of 6, 610: none in 4). The alarm waited for
   Face ID's daemon, which was refused a slot.
