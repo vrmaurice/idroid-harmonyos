@@ -480,7 +480,24 @@ var launchdConstrainedDisabledLabels = []string{
 	"com.apple.airplayd",
 }
 
-const launchdConstrainedStampSuffix = "constrained-v10\n"
+// What an alarm or timer of the Clock needs, one after another. launchd starts a job again only
+// ThrottleInterval seconds after its last start, 10 unless the job says otherwise (tccd has 1, accountsd
+// 3): one put off for want of a slot, or ended a moment before it was asked for, held the sound back
+// that long, and most rings had one or two (6 rings on a phone, the sound 12 to 30 s late). Not
+// mobiletimerd: it runs by then, and is asked for all through the boot, where it was tried 14 to 32 times.
+var launchdConstrainedRetryLabels = map[string]bool{
+	"com.apple.biometrickitd.pearl":      true,
+	"com.apple.containermanagerd.system": true,
+	"com.apple.itunesstored":             true,
+	"com.apple.linkd":                    true,
+	"com.apple.liveactivitiesd":          true,
+	"com.apple.mediaparserd":             true,
+	"com.apple.mediaplaybackd":           true,
+}
+
+const launchdConstrainedRetrySeconds = 2
+
+const launchdConstrainedStampSuffix = "constrained-v13\n"
 
 func launchdPruneStamp(constrainedProcs bool) string {
 	if constrainedProcs {
@@ -556,6 +573,7 @@ func pruneLaunchdCacheFor(root string, constrainedProcs bool) error {
 	watch := isWatch(root)
 	if constrainedProcs && !watch {
 		reportUnprunable(doc, launchdConstrainedDisabledLabels)
+		reportRetryLabels(doc)
 	}
 	pruneLaunchdDocWithMode(doc, watch, constrainedProcs)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
@@ -670,6 +688,25 @@ func reportUnprunable(doc map[string]any, labels []string) {
 	}
 }
 
+// reportRetryLabels says on stderr which of launchdConstrainedRetryLabels are no LaunchDaemon, so that
+// launchd still waits its 10 s with them.
+func reportRetryLabels(doc map[string]any) {
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	missing := map[string]bool{}
+	for l := range launchdConstrainedRetryLabels {
+		missing[l] = true
+	}
+	for _, raw := range lds {
+		if job, ok := raw.(map[string]any); ok {
+			label, _ := job["Label"].(string)
+			delete(missing, label)
+		}
+	}
+	for l := range missing {
+		fmt.Fprintf(os.Stderr, "fwprep: %s is no LaunchDaemon, its retry interval stays; named at %q\n", l, placesOf(doc, l, ""))
+	}
+}
+
 func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWithMode(doc, false, false) }
 
 func pruneLaunchdDocFor(doc map[string]any, watch bool) { pruneLaunchdDocWithMode(doc, watch, false) }
@@ -691,6 +728,9 @@ func pruneLaunchdDocWithMode(doc map[string]any, watch, constrainedProcs bool) {
 				continue
 			}
 			label, _ := job["Label"].(string)
+			if constrainedProcs && !watch && launchdConstrainedRetryLabels[label] {
+				job["ThrottleInterval"] = launchdConstrainedRetrySeconds
+			}
 			coreKeep := launchdCoreKeepLabels[label] && !(constrainedProcs && launchdConstrainedDeferLabels[label])
 			if coreKeep || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
 				continue

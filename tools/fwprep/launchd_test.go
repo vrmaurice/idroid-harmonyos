@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1961,8 +1962,13 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	cache := filepath.Join(xpc, "launchd.plist")
 	const ppsKey = "/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist"
 	const nanoKey = "/System/Library/LaunchDaemons/com.apple.nanoregistryd.plist"
+	const playerKey = "/System/Library/LaunchDaemons/com.apple.mediaplaybackd.plist"
 	orig := map[string]any{
 		"LaunchDaemons": map[string]any{
+			playerKey: map[string]any{
+				"Label":        "com.apple.mediaplaybackd",
+				"MachServices": map[string]any{"com.apple.coremedia.mediaplaybackd.player.xpc": true},
+			},
 			nanoKey: map[string]any{
 				"Label":        "com.apple.nanoregistryd",
 				"RunAtLoad":    true,
@@ -2017,6 +2023,9 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	if lds[ppsKey] == nil {
 		t.Fatal("standard mode dropped PerfPowerServices")
 	}
+	if _, has := lds[playerKey].(map[string]any)["ThrottleInterval"]; has {
+		t.Fatalf("standard mode changed mediaplaybackd's retry interval: %#v", lds[playerKey])
+	}
 	if lds[locationJobKey] == nil {
 		t.Fatal("standard mode missing idroid-location job")
 	}
@@ -2044,6 +2053,9 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	ch := lds["/System/Library/LaunchDaemons/com.apple.chronod.plist"].(map[string]any)
 	if ch["RunAtLoad"] != true {
 		t.Fatalf("constrained mode stripped chronod RunAtLoad: %#v", ch)
+	}
+	if s := fmt.Sprint(lds[playerKey].(map[string]any)["ThrottleInterval"]); s != "2" {
+		t.Fatalf("constrained mode: mediaplaybackd's retry interval is %s", s)
 	}
 	nano, _ := lds[nanoKey].(map[string]any)
 	if nano["MachServices"] == nil || nano["RunAtLoad"] != nil {
