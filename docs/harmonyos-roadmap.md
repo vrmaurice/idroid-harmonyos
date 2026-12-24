@@ -219,10 +219,31 @@ To do:
       | Home Screen (s) | 60 to 187 | 47 to 111 |
 
       Settings, Notes and Clock opened in 5 boots of 5, Photos in 4. Timers sound as before (4 of 4, 4.8 to 9.0 s after the time).
-- [ ] **Next:** the other services SpringBoard waits for at a launch. Photos (621, boot 3): mobileactivationd was ended 2 s after its
-      start, 3 s before the tap, for a swap-in, and SpringBoard waited 6 s for it, then for bluetoothd, put off meanwhile. After the
-      Home Screen it waits longest for bluetoothd and wifid (11 boots of 617 to 621: 67 and 78 times, 432 and 376 s in all), nearly
-      each time ended less than 30 s before. nanoregistryd is put off 6 to 13 times in most boots.
+- [x] The other services SpringBoard and backboardd wait for at a launch (APKs 622 to 629, 2026-12-24):
+  - bluetoothd and wifid were ended 23 times a boot, mostly for each other, and asked for again within 9 s. No swap-out: a timer of
+    theirs is always due. Once the first app has opened they are the last to go (`kResidentPrograms`). Alone that opened no more apps
+    (622 to 625): what was swapped out waited longer for a place instead, manageddeviced 15 s in the mean after a tap.
+  - So a swap-in SpringBoard, backboardd or the app waits for makes room as an app does, from its fourth try on, manageddeviced at once.
+  - An app being opened asks for no more swap-outs after its second round. On 626 five in turn refused, and Photos was put off.
+  - **A message lost in a swap-out.** The threads stand still for some 0.4 s before the process is marked as out, and only from the mark
+    on does a message bring it back. One that came in between lay unread: mediaplaybackd's to PowerLog's service, for 60 s, and a timer
+    rang without a sound (627). Now the process stays if one came. The bug was there in 621 as well. Seen 7 times on 628 (10 boots).
+  - **A frozen screen.** backboardd reports to PowerLog as it draws and waits for the answer, not on its main thread, so nobody saw that it
+    held the screen up. PowerLog's service, swapped out, had no place for 131 s in one boot of 628, and no app opened in it. backboardd was
+    found waiting there for 10 to 62 s in 11 other boots of 620 to 628, and in none of 10 on 629 (`kScreenPrograms`).
+  - fontservicesd and iconservicesagent are tried again after 2 s (fwprep).
+
+      | | 621 | 624 | 627 | 628 | 629 |
+      | --- | --- | --- | --- | --- | --- |
+      | Apps on screen 22 s after the tap | 19 of 20 | 40 of 44 | 24 of 24 | 20 of 24 | 32 of 32 |
+      | Timers with sound | 4 of 4 | 4 of 4 | 3 of 4 | 8 of 8 | 4 of 4 |
+      | Sound after the time (s) | 4.8 to 9.0 | 2.7 to 15.4 | 5.3 to 7.0 | 3.0 to 15.2 | 3.1 to 13.2 |
+      | Wait of swapped-out programs for a place, a boot (s) | 185 | 315 | 113 | 129 | 141 |
+      | Home Screen (s) | 47 to 111 | 60 to 181 | 55 to 126 | 37 to 95 | 28 to 85 |
+
+      622, 623 and 625: 15 of 16, 17 of 20 and 20 of 24. (629: two more boots are not counted, iDroid's update window covered the screen.)
+- [ ] One boot of 622 stayed at the Apple logo (still there at 163 s), a SpringBoard thread waiting in KeyboardArbiter. And in one of 624 the
+      Home gesture did nothing for about a minute. Neither explained; the second may have been the frozen screen above.
 - [ ] Clock's list was still empty 22 s after the tap in one boot of 3 on 613 and on 620 (none of 5 on 621). And in one boot of the timer
       test (Home Screen at 48 s) Clock did not open in three taps: it waited for sleepd, which had no slot, with many of the boot's
       services still waiting. No alarm was near. Again on 617 (1 boot of 4): sleepd was ended 2 s after its start.
@@ -309,7 +330,8 @@ To do:
 - [ ] **App-open priority:** when the app being opened waits on a daemon (or a swapped-out daemon), make room
       within about 2 s by evicting a busy daemon that isn't serving SpringBoard or that app. Stay well under the 10 s
       watchdog.
-- [ ] Don't let the boot-starvation escape take spare programs once the Home Screen is up.
+- [ ] Don't let the boot-starvation escape take spare programs once the Home Screen is up. (Partly, 2026-12-24: for what holds nothing
+      up it now comes after 60 s, not 20.)
       Confirmed in APK 557's log: it fired 98 times in 9 minutes, about 11 a minute to the end, mostly for siriactionsd
       (37) and mobiletimerd (26). The code has no check that the boot is over.
 - [ ] Photos: capture the misdrawn buttons and find the cause (CPU renderer gap, or a missing symbol or font asset).
@@ -369,6 +391,8 @@ Done when Goal 2 holds.
 
 ## Log
 
+- 2026-12-24: APKs 622 to 629 on the phone: 32 of 32 app launches and 4 of 4 timers on 629. Two causes found: a message lost while a
+  program is swapped out (a silent timer), and backboardd waiting for PowerLog's swapped-out service (a frozen screen).
 - 2026-12-24: APK 621 on the phone: what was swapped in again is no longer killed for room, manageddeviced never; 19 of 20 app
   launches, Home Screen at 47 to 111 s.
 - 2026-12-23: APKs 614 to 620 on the phone: the Clock's sound comes 1.4 to 12.6 s after the time (613: 12 to 30 s), 11 of 11 on 620.

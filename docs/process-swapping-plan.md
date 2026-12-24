@@ -441,7 +441,9 @@ Steps, each tested on the phone (or emulator) before the next:
   is when it comes back at the latest. The swapper epolls the held sockets and pipes: data on
   one wants it back. `task_for_pid` and memory access to a swapped task are not triggers yet.
 - **Refusals.** A process whose next timer is within 10 s stays (it would be back at once), so
-  does one mapping more than 32 memobj entries. A process that stays is killed by the budget
+  does one mapping more than 32 memobj entries, and one that got a message while its threads
+  stood still (`wanted` is set only from the mark on, so it would lie there unread; looked at
+  before the mark, and once more right after it). A process that stays is killed by the budget
   for the next 5 minutes instead of being asked again.
 - **The budget.** `shed_for_proc_budget` first asks a victim to swap out (a child of launchd,
   at least 15 s old: younger ones are still starting up) and waits up to 1.5 s; one that stays
