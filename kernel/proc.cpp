@@ -137,6 +137,7 @@ struct Proc {
   uint64_t swap_sigs;      // host signals sent to it while swapped out, raised when it is back
   int32_t swap_mem[kSwapMem];  // swapped out: the memobj entries it maps (mem-<id>), which
   int32_t nswap_mem;           // memobj's collector counts as mapped meanwhile
+  bool came_back;          // was swapped out before: up long ago, whatever start_steady_ns says
   int64_t swap_refused_ns; // when it last stayed after a swap-out request (the budget then kills)
   int64_t boot_keep_ns;    // started for SpringBoard's or backboardd's message: left alone until then
   bool boot_service;       // one of the tuning's `boot`, started before the first app opened
@@ -1392,6 +1393,9 @@ thread_local bool t_last_spawn = false;
 // whose icon it has not drawn yet (on the phone, 4 boots of 5 without it, none of 4 with it).
 thread_local bool t_helper_again = false;
 constexpr int64_t kSwapRefusedNs = 300000000000LL;  // a process that stayed is killed for 5 min
+// SpringBoard asks it at each app launch (AppRestrictions). Ended, it was started again at once or, more often
+// than not, put off for launchd's 10 s, in which no app opened: swapped out only.
+constexpr char kLaunchPrograms[] = "manageddeviced";
 
 // The budget's first choice: a child of launchd swaps out instead of dying (swap_in.cpp). The
 // process decides whether it can. Nothing waits for it here: whoever shed it waits for the slot
@@ -1407,11 +1411,14 @@ bool try_swap_out(int slot, int32_t pid, int32_t host) {
     if (!p.used || p.pid != pid || p.host_pid != host || p.ppid != 1) return false;
     // kAlarmYields stay for a moment's reason (a timer about to fire, a message just come) and are never
     // killed: asked once per alarm, one or both kept their slots all through it (its sound 18 s late, or none).
-    const int64_t refused_for =
-        t_ring_spawn && in_name_list(kAlarmYields, base_name(p.path)) ? 1500000000LL : kSwapRefusedNs;
+    const int64_t refused_for = t_ring_spawn && in_name_list(kAlarmYields, base_name(p.path)) ? 1500000000LL
+                                : in_name_list(kLaunchPrograms, base_name(p.path))            ? 5000000000LL
+                                                                                              : kSwapRefusedNs;
     if (p.swap_refused_ns && now - p.swap_refused_ns < refused_for) return false;
-    // Still starting up: it would be wanted back at once (killed, launchd starts it on demand).
-    if (p.start_steady_ns > 0 && now - p.start_steady_ns < tune().swap_after_s * 1000000000LL) return false;
+    // Still starting up: it would be wanted back at once (killed, launchd starts it on demand). Not one that
+    // was swapped out before, whose age counts from its return: 15 a boot were killed for it, seconds after
+    // someone had wanted them back.
+    if (!p.came_back && p.start_steady_ns > 0 && now - p.start_steady_ns < tune().swap_after_s * 1000000000LL) return false;
     p.swap_refused_ns = 0;
   }
   {
@@ -1803,6 +1810,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
     // And liveactivitiesd, which SpringBoard listens to for the alert: ended and started again only once the
     // alarm was due, it played its sound on the Home Screen with nothing there to stop it with.
     if (!booting() && in_name_list("UserEventAgent,mobiletimerd,liveactivitiesd", base_name(v.path))) swap_only = true;
+    if (in_name_list(kLaunchPrograms, base_name(v.path))) swap_only = true;
     if (v.held && base_name(v.path) == "usernotificationsd") swap_only = true;  // it has the alert's notification
     {
       shm::Hold h(g->lock);
@@ -3679,6 +3687,7 @@ int swap_become(int32_t pid, uint64_t* sigs) {
         p.swapped = false;
         // Brought back because it is wanted: the budget gives it the grace of a new process.
         p.start_steady_ns = steady_now_ns();
+        p.came_back = true;
         p.budget_busy_ns = 0;
         if (g->restoring > 0) --g->restoring;
         break;
