@@ -1113,6 +1113,20 @@ constexpr char kAlarmAskedPrograms[] =
 // audiomxd asks bluetoothd (its BluetoothAudio plug-in, a synchronous request) and waited 60 s and more for it
 // when it did not run: it is started for the alarm as the player's are, and each has kRouteAnswerNs to answer.
 constexpr char kAlarmRoutePrograms[] = "bluetoothd,wifid";
+// launchd starts a job again 10 s after its last start at the earliest, put off or ended (fwprep has it wait
+// less for the alarm's daemons, launchdConstrainedRetryLabels). Not this XPC service, whose interval is not in
+// the job cache: ended 1.5 s before the time, it had the player wait until 6 s after it.
+constexpr char kAlarmSlowPrograms[] = "PerfPowerTelemetryClientRegistrationService";
+constexpr int64_t kLaunchdRetryNs = 10000000000LL;
+// Asked for with the event and again as the alert shows, just before the player is told to start: ended in
+// between to make room, it was started again 4 to 8 s after the time, and the sound came 2 to 3 s after that.
+// And what linkd and the player ask for their containers: swapped out 6 s before the time, it was wanted at once.
+constexpr char kAlarmReadyPrograms[] = "biometrickitd,containermanagerd_system";
+// The decoder, asked for once the player has been told to start, for audiomxd as well: the last of them all.
+// Put off, launchd tries this XPC service again 10 s later, and audiomxd gives up on it as late, aborts
+// (_ReportRPCTimeout) and takes the player's sound with it (3 silent rings of 10 on APKs 614 to 616, each this
+// way). It waits as an app does, and what the alarm asked before it, answered by then, goes for it.
+constexpr char kAlarmLastPrograms[] = "AudioConverterService";
 constexpr int64_t kRouteAnswerNs = 4000000000LL;
 // Of the tuning's `keep`, the wallpaper and the keyboard: swapped out for the alarm, last of all. Without them
 // 29 of 29 slots were held, and mediaplaybackd was put off until the ringing was over. Not usermanagerd and
@@ -1129,6 +1143,7 @@ constexpr int64_t kAlarmHoldNs = 60000000000LL;
 // (ClockAngel), the player's, its parser's, and linkd's, which SpringBoard asks before it has the sound
 // played (put off once, the player started 10 s late).
 constexpr int kAlarmRoom = 4;
+constexpr int64_t kAlarmNoticeNs = 10000000000LL;  // how long before the time mobiletimerd gets its event
 
 // The last sign of an alarm or timer that rings (steady ns; 0: none, or iOS still boots): launchd or
 // UserEventAgent sent mobiletimerd a message, the event for one that is due. Within a minute of that, that
@@ -1369,6 +1384,8 @@ thread_local bool t_blocking = false;
 thread_local bool t_alert_spawn = false;
 // A spawn (or swap-in) that a ringing alarm waits for: kAlarmYields give way as well.
 thread_local bool t_ring_spawn = false;
+// One of kAlarmLastPrograms, for a ringing alarm.
+thread_local bool t_last_spawn = false;
 // Shedding for one of SpringBoard's helpers (PosterBoard, InputUI) that was refused before in this
 // boot. RunningBoard asks a few times in 10 s and then never again: without PosterBoard the icon
 // service waits for it for good, and SpringBoard's main thread for the icon service, at the first app
@@ -1388,7 +1405,11 @@ bool try_swap_out(int slot, int32_t pid, int32_t host) {
     shm::Hold h(g->lock);
     Proc& p = g->procs[slot];
     if (!p.used || p.pid != pid || p.host_pid != host || p.ppid != 1) return false;
-    if (p.swap_refused_ns && now - p.swap_refused_ns < kSwapRefusedNs) return false;
+    // kAlarmYields stay for a moment's reason (a timer about to fire, a message just come) and are never
+    // killed: asked once per alarm, one or both kept their slots all through it (its sound 18 s late, or none).
+    const int64_t refused_for =
+        t_ring_spawn && in_name_list(kAlarmYields, base_name(p.path)) ? 1500000000LL : kSwapRefusedNs;
+    if (p.swap_refused_ns && now - p.swap_refused_ns < refused_for) return false;
     // Still starting up: it would be wanted back at once (killed, launchd starts it on demand).
     if (p.start_steady_ns > 0 && now - p.start_steady_ns < tune().swap_after_s * 1000000000LL) return false;
     p.swap_refused_ns = 0;
@@ -1510,6 +1531,11 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       // What the alarm has asked already, and chronod: the last to go, for something else it waits for.
       // Held to the end, they and the rest were all 29, and containermanagerd_system, which the player
       // stood waiting for, had no place while the timer rang.
+      // Started before the time, for the player to come.
+      if (rings && !t_last_spawn && p.start_steady_ns < alarm_event_ns + kAlarmNoticeNs &&
+          ((in_name_list(kAlarmSlowPrograms, base) && now - p.start_steady_ns < kLaunchdRetryNs) ||
+           (in_name_list(kAlarmReadyPrograms, base) && now - alarm_event_ns < 2 * kAlarmNoticeNs)))
+        continue;
       const bool route = shown && in_name_list(kAlarmRoutePrograms, base);
       if (route && t_ring_spawn && now - p.start_steady_ns < kRouteAnswerNs) continue;
       const bool asked = !route && in_name_list(kAlarmAskedPrograms, base);
@@ -1517,7 +1543,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       const bool drew = base == "chronod" || (shown && in_name_list(kAlarmDrewPrograms, base));
       const bool held = rings && t_ring_spawn && !t_alert_spawn && (asked || drew);
       // One just started has not answered the player yet: for bluetoothd too.
-      if (held && asked && shown && now - p.start_steady_ns < kRouteAnswerNs) continue;
+      if (held && asked && shown && !t_last_spawn && now - p.start_steady_ns < kRouteAnswerNs) continue;
       // ClockAngel, started for this alert, for 2 minutes: ended after 47 s, it was just starting again as its X
       // was tapped, and the alert stayed. Not once an app has opened since, nor one left from before
       // (make_alarm_room).
@@ -1631,7 +1657,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       const bool appex = vp.find(".appex/") != std::string_view::npos;
       // One held for the alarm goes only once it has answered: nothing sent to it for 2 s. What it left
       // unread longer than that it is not about to answer.
-      if (victims[i].held && now - ipc::vip_in_ns(victims[i].pid) < 2000000000LL) {
+      if (victims[i].held && !t_last_spawn && now - ipc::vip_in_ns(victims[i].pid) < 2000000000LL) {
         note(why_asked, victims[i].path);
         continue;
       }
@@ -2108,8 +2134,12 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   if (self().pid == 1) poll_children_status();
   int live = count_live_procs();
   // The last slots are the alarm's while one rings: videocodecd and datamigrator, for which nobody waited,
-  // took the two just made for liveactivitiesd. launchd asks for them again.
-  if (app_demand == 0 && !blocking && !is_user_app(what) && live >= hard_cap - kAlarmRoom) {
+  // took the two just made for liveactivitiesd. launchd asks for them again. Nor are they for the Home Screen's
+  // widgets, started again every 2 to 3 s while the player's helpers were put off, nor for wifid, which some
+  // queues of SpringBoard's wait for but neither the alert nor its sound.
+  const bool no_radio = argv && argv[0] && argv[1] && spawn_in_list("wifid", what, argv[1]);
+  if (app_demand == 0 && (!blocking || no_radio) && (!is_user_app(what) || is_yielding_helper(what)) &&
+      live >= hard_cap - kAlarmRoom) {
     bool rings;
     {
       shm::Hold h(g->lock);
@@ -2117,7 +2147,7 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
     }
     const char* job = argv && argv[0] && argv[1] ? argv[1] : (what ? what : "fork");
     if (rings && !spawn_in_list(kAlarmPrograms, what, job) && !spawn_in_list(kSoundPrograms, what, job) &&
-        !spawn_in_list(kAlarmAskedPrograms, what, job) &&
+        (no_radio || !spawn_in_list(kAlarmAskedPrograms, what, job)) &&
         !spawn_in_list("UserEventAgent,UserEventAgent-System", what, job)) {
       logf("ikernel: proc-budget: %s waits until the alarm has rung (live %d, %d message%s waiting)", job, live, demand,
            demand == 1 ? "" : "s");
@@ -2165,7 +2195,10 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
     // needs: put off, each came 10 to 20 s later, one after another, and the alert was gone by then. Once the
     // alert is up whoever asks: the player, just started, was not yet among those the person waits on, and
     // PowerLog's service, which it stood waiting for, was put off five times in a row as wanted by nobody.
-    ring = alarm || (rings && (boot_demand > 0 || shown) &&
+    // Or once the player has been started, which may be a moment before the alert counts as up (0.2 s: the
+    // same service put off for 10 s).
+    const bool plays = steady_now_ns() - g->alarm_sound_ns.load(std::memory_order_relaxed) < 10000000000LL;
+    ring = alarm || (rings && (boot_demand > 0 || shown || plays) &&
                      (spawn_in_list(kSoundPrograms, what, label) || spawn_in_list(kAlarmAskedPrograms, what, label)) &&
                      !(shown && spawn_in_list("wifid", what, label)));
     if (ring) {
@@ -2253,7 +2286,9 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   // What draws an alarm's alert waits as an app does: put off after 1 s, liveactivitiesd missed a slot by
   // 0.2 s and came 11 s later, with the alert given up. Not what its sound asks: launchd answers no one
   // meanwhile, and mediaparserd, started just before, could not check in for 3 s.
-  const int64_t wait_ns = (alert ? tune().wait_app_ms
+  // (Tried for kAlarmSlowPrograms on APK 615: the same again.) But for the last of them.
+  const bool last = ring && spawn_in_list(kAlarmLastPrograms, what, label);
+  const int64_t wait_ns = (alert || last ? tune().wait_app_ms
                            : blocking || (helper && !helper_again) ? std::min(tune().wait_app_ms, 1000)
                            : app ? tune().wait_app_ms : boot_demand > 0 ? tune().wait_vip_ms
                                                    : demand > 0 ? tune().wait_demand_ms : 0) * 1000000LL;
@@ -2280,6 +2315,7 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
       t_blocking = blocking;
       t_alert_spawn = alert;
       t_ring_spawn = ring;
+      t_last_spawn = last;
       t_own_app_spawn = app && opens_in_front(what);  // a helper leaves no app behind
       t_boot_starved = starved || (blocking && round > 0);
       t_helper_again = helper_again;
@@ -2288,7 +2324,7 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
       t_app_spawn = false;
       t_own_app_spawn = false;
       t_boot_starved = false;
-      t_blocking = t_alert_spawn = t_ring_spawn = false;
+      t_blocking = t_alert_spawn = t_ring_spawn = t_last_spawn = false;
       t_helper_again = false;
       live = count_live_procs(&shedding);
       (void)shed;
@@ -3492,6 +3528,19 @@ void give_restore_place();
 // process being swapped), and waits up to 2 s for it to be reaped.
 bool take_restore_place(int32_t keep_pid) {
   if (!g) return false;
+  if (g->max_procs > 0 && !ipc::serves_blocking(keep_pid)) {
+    // The slots kept for an alarm that rings (see ensure_proc_budget_before_spawn): the keyboard and the
+    // wallpaper, swapped out to make them, were back in 1 to 6 s later. The swapper asks again.
+    shm::Hold h(g->lock);
+    const Proc* p = by_pid(keep_pid);
+    const std::string_view base = p ? base_name(p->path) : std::string_view();
+    int live = g->restoring;
+    for (const auto& q : g->procs) live += q.used && !q.exited && !q.swapped;
+    if (p && live >= g->max_procs + 2 - kAlarmRoom && alarm_rings_locked(steady_now_ns()) &&
+        !opens_in_front(p->path) && base != "UserEventAgent" && !in_name_list(kAlarmPrograms, base) &&
+        !in_name_list(kSoundPrograms, base) && (base == "wifid" || !in_name_list(kAlarmAskedPrograms, base)))
+      return false;
+  }
   auto try_take = [] {
     shm::Hold h(g->lock);
     if (g->max_procs > 0) {
@@ -3543,8 +3592,12 @@ bool take_restore_place(int32_t keep_pid) {
     // then told launchd that a timer was due.
     alert = alert || (!booting() && !shown && p && base_name(p->path) == "UserEventAgent");
     // The sound's own whoever asks: mediaparserd, wanted by a player just started, waited 32 s for a place.
+    // And what those ask: containermanagerd_system, wanted by linkd, which SpringBoard waited for, had none
+    // for as long as the alert was up, and nothing was heard (1 ring of 11 on APK 619).
     ring = alert || (rings && p &&
                      (in_name_list(kSoundPrograms, base_name(p->path)) ||
+                      (in_name_list(kAlarmAskedPrograms, base_name(p->path)) &&
+                       !in_name_list(kAlarmRoutePrograms, base_name(p->path))) ||
                       (for_vip && !in_name_list(kAlarmYields, base_name(p->path)) &&
                        !(shown && base_name(p->path) == "wifid"))));
   }
