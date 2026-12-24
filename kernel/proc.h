@@ -29,7 +29,8 @@ int swap_become(int32_t pid, uint64_t* sigs);
 void swap_lost(int32_t pid);
 int swapped_task(int32_t pid);
 bool any_swapped();
-bool take_restore_place(int32_t keep_pid);  // false: no room in the process budget
+// false: no room in the process budget. `tries`: how often it was asked for before, about once a second.
+bool take_restore_place(int32_t keep_pid, int tries = 0);
 void give_restore_place();
 
 // A kernel object shared by every process, created in the first one (names are fixed in

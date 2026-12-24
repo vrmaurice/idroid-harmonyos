@@ -1396,6 +1396,17 @@ constexpr int64_t kSwapRefusedNs = 300000000000LL;  // a process that stayed is 
 // SpringBoard asks it at each app launch (AppRestrictions). Ended, it was started again at once or, more often
 // than not, put off for launchd's 10 s, in which no app opened: swapped out only.
 constexpr char kLaunchPrograms[] = "manageddeviced";
+// SpringBoard, the apps and each other ask these all the time: ended 23 times a boot, mostly for one another, each
+// was asked for again within 9 s, and SpringBoard stood waiting for it. No swap-out helps, a timer of theirs is
+// always due within seconds. Once the first app has opened they are the last to go, and only where `spare` gives
+// way too: for what holds the screen up or an app being opened. (Never, on APKs 622 to 624: 5 app launches were
+// refused, and a swap-in that held the screen up found no place for 5 s.) A ringing alarm has its own rules
+// (kAlarmRoutePrograms).
+constexpr char kResidentPrograms[] = "bluetoothd,wifid";
+// backboardd reports to PowerLog as it draws, in a synchronous request, and not on its main thread, the only one
+// ipc::serves_blocking goes by. Swapped out and wanted back, PowerLog's service had no place for 20 to 131 s in
+// most boots (APKs 621 to 628), and for as long the screen could stand still: no app opened at all in one.
+constexpr char kScreenPrograms[] = "PerfPowerTelemetryClientRegistrationService";
 
 // The budget's first choice: a child of launchd swaps out instead of dying (swap_in.cpp). The
 // process decides whether it can. Nothing waits for it here: whoever shed it waits for the slot
@@ -1468,6 +1479,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
     int64_t boot_keep_ns;  // Proc's
     bool boot_service, boot_asked;
     bool last;  // still owes SpringBoard an answer: goes only when no other can (t_helper_again)
+    bool resident;  // one of kResidentPrograms: goes after all others (last)
     bool held;  // kept for a ringing alarm: goes after all others (last), and only once it has answered
     bool route;  // one of kAlarmRoutePrograms, for the alarm's sound: goes although it serves SpringBoard
     char path[256];
@@ -1533,6 +1545,8 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       if (in_name_list(tune().spare, base) && (!t_boot_starved || (booting() && base == "idroid-installd")) &&
           !(t_ring_spawn && !booting() && base == "idroid-installd"))
         continue;
+      const bool resident = !booting() && !rings && in_name_list(kResidentPrograms, base);
+      if (resident && !t_boot_starved) continue;
       if (front_start && p.start_steady_ns == front_start && is_user_app(p.path) && !is_system_ui_app(p.path))
         continue;  // the app in front
       // What the alarm has asked already, and chronod: the last to go, for something else it waits for.
@@ -1612,6 +1626,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       victims[n].boot_service = p.boot_service;
       victims[n].boot_asked = p.boot_asked;
       victims[n].last = victims[n].held = held;
+      victims[n].resident = resident;
       victims[n].route = route && t_ring_spawn && !t_alert_spawn;
       snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
       ++n;
@@ -1650,7 +1665,8 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
     for (int i = 0; i < n; ++i) {
       const bool boot_keeps = booting() && (owes_answer(victims[i]) ||
                                             (now < victims[i].boot_keep_ns && (!t_blocking || victims[i].boot_service)));
-      victims[i].last = boot_keeps || victims[i].held;
+      // For the app's own spawn first of what is not idle: ended, they are back on their own.
+      victims[i].last = boot_keeps || victims[i].held || (victims[i].resident && !t_own_app_spawn);
       if ((!t_own_app_spawn && !victims[i].route && ipc::serves_blocking(victims[i].pid)) ||
           (boot_keeps && !t_helper_again)) {
         note(boot_keeps ? why_waited : why_serves, victims[i].path);
@@ -1840,7 +1856,7 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
           }
           // The person waits: no restart cost is spared for it. Where a swap-out is possible
           // it is swapped out; where none is (the swapper making room), killed.
-          if (!t_no_swap_shed && !end_left && !helper) swap_only = true;
+          if (!t_no_swap_shed && !end_left && !helper && !v.resident) swap_only = true;
         }
         strikes = since_ns < cooldown_ns + kReturnWindowNs ? std::min(rec->strikes + 1, kMaxStrikes) : 0;
       } else {
@@ -1853,7 +1869,8 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       }
       p.budget_shed_ns = now;
     }
-    if (!end_left && try_swap_out(v.slot, v.pid, v.host)) {  // its budget_shed_ns stays set until it is out
+    // One of kResidentPrograms would refuse, 0.4 s later.
+    if (!end_left && !v.resident && try_swap_out(v.slot, v.pid, v.host)) {  // its budget_shed_ns stays set until it is out
       ++killed;
       logf("ikernel: proc-budget: swapping out pid %d (%s, tier %d, age %lld s) [live %d, target %d, cap %d]", v.pid,
            v.path, v.tier, static_cast<long long>(age_ns / 1000000000LL), live, target_live, g->max_procs);
@@ -2304,9 +2321,10 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   // was put off for 10 s with bluetoothd, killed for it, gone 20 ms later.
   auto wait_for = [&](int ending) { return wait_ns + (ring && ending > 0 ? 500000000LL : 0); };
   const int64_t began = steady_now_ns();
-  // Not at 20 s during the boot, for one that holds nothing up: sleepd, wifid and siriactionsd took the slots of
-  // accountsd, audiomxd and installcoordinationd over and over, which SpringBoard did wait on.
-  const int64_t kBootStarvedNs = (booting() && !blocking ? 60 : 20) * 1000000000LL;
+  // Not at 20 s for one that holds nothing up: sleepd, wifid and siriactionsd took the slots of accountsd,
+  // audiomxd and installcoordinationd over and over, which SpringBoard did wait on. In the boot, and after it
+  // (siriactionsd, chronod, usernotificationsd and sleepd: 22 times a boot with four apps opened).
+  const int64_t kBootStarvedNs = (blocking ? 20 : 60) * 1000000000LL;
   const bool starved = boot_demand > 0 && demand_since_ns > 0 && began - demand_since_ns >= kBootStarvedNs;
   if (starved)
     logf("ikernel: proc-budget: %s waited %lld s on the boot path: spare programs give way", label,
@@ -2325,13 +2343,19 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
       t_ring_spawn = ring;
       t_last_spawn = last;
       t_own_app_spawn = app && opens_in_front(what);  // a helper leaves no app behind
-      t_boot_starved = starved || (blocking && round > 0);
+      // Nor does an app the person opens go without: put off, it is a failed launch (5 in 20 on APK 623, with
+      // nothing left that might go).
+      // And it asks for no more swap-outs then: five in turn refused, each after 0.4 s, and its 3 s were gone
+      // (Photos on APK 626).
+      const bool app_starved = t_own_app_spawn && round > 1;
+      t_boot_starved = starved || (blocking && round > 0) || app_starved;
+      t_no_swap_shed = app_starved;
       t_helper_again = helper_again;
       const int shed = shed_for_proc_budget(hard_cap - 1, true, round > 0 || demand > 0 || app,
                                             boot_demand > 0 || app, app || boot_demand > 0);
       t_app_spawn = false;
       t_own_app_spawn = false;
-      t_boot_starved = false;
+      t_boot_starved = t_no_swap_shed = false;
       t_blocking = t_alert_spawn = t_ring_spawn = t_last_spawn = false;
       t_helper_again = false;
       live = count_live_procs(&shedding);
@@ -3534,7 +3558,7 @@ void give_restore_place();
 // place in the budget first, never the last one (a spawn at the hard cap would have none). With
 // none free it makes room as a spawn at the cap does (an idle daemon shed, never `keep_pid`, the
 // process being swapped), and waits up to 2 s for it to be reaped.
-bool take_restore_place(int32_t keep_pid) {
+bool take_restore_place(int32_t keep_pid, int tries) {
   if (!g) return false;
   if (g->max_procs > 0 && !ipc::serves_blocking(keep_pid)) {
     // The slots kept for an alarm that rings (see ensure_proc_budget_before_spawn): the keyboard and the
@@ -3590,9 +3614,17 @@ bool take_restore_place(int32_t keep_pid) {
   // Once the alert is up its sound's programs do not give way to it any more: for UserEventAgent's next timer
   // mediaplaybackd was swapped out 17 s into the ringing, and nothing was heard.
   bool rings, alert = false, ring = false;
+  // Once the first app has opened, what those wait for makes room as an app does: manageddeviced at once, as its
+  // start would, any other after 3 s. Swapped out rather than ended, manageddeviced had no place for 15 s after a
+  // tap in the mean, and 97 s at worst (APKs 621 to 625).
+  bool launch = false, screen = false;
   {
     shm::Hold h(g->lock);
     rings = alarm_rings_locked(steady_now_ns());
+    if (const Proc* q = by_pid(keep_pid); q && for_vip) {
+      launch = !booting() && !rings && (tries >= 3 || in_name_list(kLaunchPrograms, base_name(q->path)));
+      screen = in_name_list(kScreenPrograms, base_name(q->path));
+    }
     const bool shown = rings && alarm_shown_locked(steady_now_ns());
     const Proc* p = by_pid(keep_pid);
     alert = rings && !shown && p && in_name_list(kAlarmPrograms, base_name(p->path));
@@ -3609,10 +3641,12 @@ bool take_restore_place(int32_t keep_pid) {
                       (for_vip && !in_name_list(kAlarmYields, base_name(p->path)) &&
                        !(shown && base_name(p->path) == "wifid"))));
   }
-  const bool blocking = ipc::serves_blocking(keep_pid) || ring;
+  const bool blocking = ipc::serves_blocking(keep_pid) || ring || screen;
   if (blocking) logf("ikernel: proc-budget: pid %d is wanted back, holding the screen up", keep_pid);
   else if (for_vip) logf("ikernel: proc-budget: pid %d is wanted back by a process the person waits on", keep_pid);
-  t_app_spawn = t_boot_starved = t_blocking = blocking;
+  t_app_spawn = blocking || launch;
+  t_boot_starved = blocking || (launch && tries >= 3);
+  t_blocking = blocking;
   t_alert_spawn = alert;
   t_ring_spawn = ring;
   t_no_swap_shed = true;

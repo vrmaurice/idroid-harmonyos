@@ -663,7 +663,7 @@ void hold(Session* s) {
 // Brings a held process back. False: no place in the budget yet (it is tried again).
 bool bring_back(Session& s) {
   const long long t0 = mono_ms();
-  if (!proc::take_restore_place(s.h.pid)) {
+  if (!proc::take_restore_place(s.h.pid, s.tries)) {
     if (++s.tries == 1) logf("ikernel: swapper: pid %d waits for a place in the process budget", s.h.pid);
     s.retry_at = t0 + 1000;
     return false;
@@ -888,8 +888,8 @@ std::vector<int32_t> memobj_ids(const swapout::Image& img) {
   return ids;
 }
 
-bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, bool dry, uint32_t wake_ms,
-               char* text, size_t len) {
+bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, bool dry, int64_t frozen_ns,
+               uint32_t wake_ms, char* text, size_t len) {
   if (!g_rv) {
     snprintf(text, len, "no swapper");
     return false;
@@ -1063,6 +1063,14 @@ bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, bo
     snprintf(text, len, "memory changed after the snapshot (%zu regions, first %s)", nbad, bad);
     return false;
   }
+  // The threads have stood still for some 0.4 s: a message that came meanwhile lies unread, and nothing would
+  // bring the process back for it. mediaplaybackd's to PowerLog's service, sent 1 ms after that was asked to
+  // swap out, lay there for 60 s, and a timer rang without a sound (APK 627).
+  if (const int came = ipc::waiting_for(proc::self_pid(), frozen_ns); came > 0) {
+    send_fds(mine, "abort", 6, nullptr, 0);
+    snprintf(text, len, "%d message%s came meanwhile", came, came == 1 ? "" : "s");
+    return false;
+  }
   {
     std::string anon;
     for (const swapout::Region& r : img.table)
@@ -1075,7 +1083,11 @@ bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, bo
     logf("ikernel: swap out: pid %d: descriptors:%s", proc::self_pid(), fd_names(fds).c_str());
   }
   logf("ikernel: swap out: pid %d (%s): swapped out", proc::self_pid(), g_exe_path);
+  const int32_t pid = proc::self_pid();
+  const int task = proc::task_of_pid(pid);
   proc::swap_mark_out(mem.data(), static_cast<int>(mem.size()));
+  // Only from the mark on does a message ask for it back: one that came since the look above has not.
+  if (ipc::waiting_for(pid, frozen_ns) > 0) ipc::task_set_wanted(task);
   send_fds(mine, "gone", 5, nullptr, 0);
   syscall(SYS_exit_group, 0);  // silently: no on_exit, the task and its ports stay
   __builtin_unreachable();
@@ -1083,10 +1095,10 @@ bool hand_over(const swapout::Image& img, const std::vector<uint8_t>& record, bo
 }  // namespace
 
 bool dry_run(const swapout::Image& img, const std::vector<uint8_t>& record, char* text, size_t len) {
-  return hand_over(img, record, true, 0, text, len);
+  return hand_over(img, record, true, 0, 0, text, len);
 }
 
-bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, char* text, size_t len) {
+bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, int64_t frozen_ns, char* text, size_t len) {
   if (proc::ppid_of(proc::self_pid()) != 1) {
     snprintf(text, len, "not launchd's child");
     return false;
@@ -1102,8 +1114,8 @@ bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, cha
     snprintf(text, len, "it maps more than %d memory entries", proc::kSwapMem);
     return false;
   }
-  return hand_over(img, record, false, next < 0 ? kNoWake : static_cast<uint32_t>(std::min(next, 0x7fffffffLL)),
-                   text, len);
+  return hand_over(img, record, false, frozen_ns,
+                   next < 0 ? kNoWake : static_cast<uint32_t>(std::min(next, 0x7fffffffLL)), text, len);
 }
 
 }  // namespace idroid::swapin

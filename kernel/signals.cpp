@@ -623,6 +623,7 @@ void* drill_main(void*) {
     }
     seen = v;
     const bool for_real = g_swap_for_real.exchange(false, std::memory_order_acq_rel);
+    const long long frozen_ns = mono_ns() - 100000000LL;  // and what a thread was just waking up for
     const FreezeResult r = freeze_threads(500LL * 1000 * 1000);
     if (r.ok && swap_round_trip_all()) {
       // Phase 3, step 1: the memory a swap would write out, taken and thrown away.
@@ -650,7 +651,7 @@ void* drill_main(void*) {
           logf("ikernel: swap dry run: pid %d (%s): no record: %s", proc::self_pid(), g_exe_path, why);
         } else if (for_real) {
           // Phase 3, step 3: a real swap. Returns only where the process stays.
-          swapin::swap_out(img, record, text, sizeof text);
+          swapin::swap_out(img, record, frozen_ns, text, sizeof text);
           logf("ikernel: swap out: pid %d (%s): stays: %s", proc::self_pid(), g_exe_path, text);
         } else {
           const long long d0 = mono_ns();

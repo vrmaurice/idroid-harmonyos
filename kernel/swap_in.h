@@ -26,7 +26,8 @@ bool dry_run(const swapout::Image& img, const std::vector<uint8_t>& record, char
 // A real swap (the same handover): launchd's process holds everything, this process exits
 // silently, and a restore child takes its place when something wants it (a message, a signal,
 // readable data, its next timer). Returns only where the process stays (`text` says why).
-bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, char* text, size_t len);
+// `frozen_ns`: when its threads began to stop (CLOCK_MONOTONIC); a message that came since is unread.
+bool swap_out(const swapout::Image& img, const std::vector<uint8_t>& record, int64_t frozen_ns, char* text, size_t len);
 // Whether there is a swapper (launchd's process started one), and a nudge for it: something a
 // swapped-out process waits for has happened.
 bool available();
