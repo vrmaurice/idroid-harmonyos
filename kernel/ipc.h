@@ -195,6 +195,7 @@ struct MainBlocked {
   MainBlocked(const MainBlocked&) = delete;
   MainBlocked& operator=(const MainBlocked&) = delete;
   const bool on;
+  int64_t since_ns = 0;
 };
 // Whether guest pid `pid` is answering such a message or was started for one, or has just answered.
 bool serves_blocking(int32_t pid);

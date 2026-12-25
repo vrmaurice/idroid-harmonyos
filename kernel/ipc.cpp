@@ -1155,6 +1155,30 @@ struct SentFor {
   uint32_t dest, dest_gen, reply;
 };
 thread_local SentFor t_sent_for = {0, 0, 0};
+// The reply port this thread sleeps on for an answer, and since when (log_slow_answer).
+thread_local uint32_t t_asked_reply = 0;
+thread_local int64_t t_asked_ns = 0;
+constexpr int64_t kSlowAnswerNs = 1500000000LL;
+
+// The last component of a process's program.
+void name_of_pid(int32_t pid, char (&out)[64]) {
+  char path[256] = "?";
+  proc::path_of(pid, path, sizeof path);
+  const char* base = strrchr(path, '/');
+  snprintf(out, sizeof out, "%s", base ? base + 1 : path);
+}
+
+// A thread stood still this long for one answer: what a slow boot or a frozen app is made of, chain by
+// chain (SpringBoard for chronod, chronod for accountsd). With --log-time only.
+void log_slow_answer(int64_t waited_ns, int32_t from_pid, int32_t msgh_id) {
+  char me[64], from[64];
+  name_of_pid(proc::self_pid(), me);
+  name_of_pid(from_pid, from);
+  logf("ikernel: slow answer: pid %d (%s) waited %lld ms for pid %d (%s), msgh_id %d%s", proc::self_pid(),
+       me, static_cast<long long>(waited_ns / 1000000), from_pid, from, msgh_id,
+       gettid() == getpid() ? ", main thread" : "");
+}
+
 // This thread took the blocking message its process is answering out of the queue.
 thread_local bool t_serving = false;
 
@@ -1587,6 +1611,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     Port* waitp_ptr = nullptr;
     Msg* got = nullptr;
     CopyoutMeta meta{};
+    int64_t slow_ns = 0;
+    int32_t slow_from = 0, slow_id = 0;
     {
       IpcHold h;
       bool bad;
@@ -1648,6 +1674,12 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           *out_more = more;
         }
         if (g_nwaits) note_wait_over(id);
+        if (t_asked_reply == id) {
+          t_asked_reply = 0;
+          slow_ns = monotonic_ns() - t_asked_ns;
+          slow_from = m->sender_pid;
+          slow_id = static_cast<int32_t>(m->id);
+        }
         const int32_t asker = blocking_msg(m, 2);
         if (asker) {
           t_serving = true;
@@ -1662,6 +1694,10 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (out_more) *out_more = false;
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
+        if (g_log_origin_ns >= 0 && t_sent_for.reply == e->port) {
+          t_asked_reply = e->port;
+          t_asked_ns = monotonic_ns();
+        }
         note_wait(e->port);
         wait_id = e->port;
         waitp_ptr = &waitp;
@@ -1675,6 +1711,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         IpcHold h;
         activate_io_interest(meta.io_interest);
       }
+      if (slow_ns >= kSlowAnswerNs) log_slow_answer(slow_ns, slow_from, slow_id);
       return MACH_MSG_SUCCESS;
     }
     int64_t left = -1;
@@ -2335,6 +2372,7 @@ uint64_t semaphore_signal(uint32_t name, bool all) {
 
 MainBlocked::MainBlocked() : on(g && gettid() == getpid()) {
   if (!on) return;
+  since_ns = monotonic_ns();
   IpcHold h;
   g_main_blocked = true;
   for (int i = 0; i < g_nwaits; ++i)
@@ -2344,8 +2382,17 @@ MainBlocked::MainBlocked() : on(g && gettid() == getpid()) {
 
 MainBlocked::~MainBlocked() {
   if (!on) return;
-  IpcHold h;
-  g_main_blocked = false;
+  {
+    IpcHold h;
+    g_main_blocked = false;
+  }
+  const int64_t slept_ns = monotonic_ns() - since_ns;
+  if (g_log_origin_ns >= 0 && slept_ns >= kSlowAnswerNs && is_vip(proc::self_pid())) {
+    char me[64];
+    name_of_pid(proc::self_pid(), me);
+    logf("ikernel: slow answer: pid %d (%s) main thread slept %lld ms on a lock or queue", proc::self_pid(), me,
+         static_cast<long long>(slept_ns / 1000000));
+  }
 }
 
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
