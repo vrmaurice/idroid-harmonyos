@@ -2011,6 +2011,14 @@ func TestConstrainedProcsPrune(t *testing.T) {
 		return doc["LaunchDaemons"].(map[string]any)
 	}
 
+	btPlugin := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/BTAudioHALPlugin")
+	if err := os.MkdirAll(filepath.Dir(btPlugin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(btPlugin, []byte("plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	// Standard mode keeps bluetoothd eager and registers idroid-location.
 	if err := pruneLaunchdCacheFor(root, false); err != nil {
 		t.Fatal(err)
@@ -2030,21 +2038,17 @@ func TestConstrainedProcsPrune(t *testing.T) {
 		t.Fatal("standard mode missing idroid-location job")
 	}
 
-	// Constrained mode re-prunes from .orig: defers bluetoothd (keeping MachServices),
-	// keeps SpringBoard and chronod eager, and omits eager idroid-location.
+	// Constrained mode re-prunes from .orig: drops bluetoothd and its audio plugin, keeps
+	// SpringBoard and chronod eager, and omits eager idroid-location.
 	if err := pruneLaunchdCacheFor(root, true); err != nil {
 		t.Fatal(err)
 	}
 	lds = read()
-	bt = lds["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].(map[string]any)
-	if _, has := bt["RunAtLoad"]; has {
-		t.Fatalf("constrained mode kept bluetoothd RunAtLoad: %#v", bt)
+	if bt := lds["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"]; bt != nil {
+		t.Fatalf("constrained mode kept bluetoothd: %#v", bt)
 	}
-	if _, has := bt["KeepAlive"]; has {
-		t.Fatalf("constrained mode kept bluetoothd KeepAlive: %#v", bt)
-	}
-	if bt["MachServices"] == nil {
-		t.Fatalf("constrained mode dropped bluetoothd MachServices: %#v", bt)
+	if _, err := os.Stat(btPlugin); !os.IsNotExist(err) {
+		t.Fatalf("constrained mode left the audio server its Bluetooth plugin (err=%v)", err)
 	}
 	sb := lds["/System/Library/LaunchDaemons/com.apple.SpringBoard.plist"].(map[string]any)
 	if sb["RunAtLoad"] != true {
@@ -2076,6 +2080,9 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	bt = lds["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].(map[string]any)
 	if bt["RunAtLoad"] != true {
 		t.Fatalf("restored standard mode did not restore bluetoothd RunAtLoad: %#v", bt)
+	}
+	if b, err := os.ReadFile(btPlugin); err != nil || string(b) != "plugin" {
+		t.Fatalf("restored standard mode did not restore the Bluetooth plugin: %v", err)
 	}
 	if lds[ppsKey] == nil {
 		t.Fatal("restored standard mode did not restore PerfPowerServices")

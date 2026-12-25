@@ -428,7 +428,7 @@ var launchdConstrainedDeferLabels = map[string]bool{
 // Background Watch/Duet/Books/Maps/logging/time daemons disabled only under
 // `-constrained-procs` to eliminate repeated on-demand respawn churn against the
 // 32-process host ceiling. Daemons whose clients retry-loop on bootstrap_look_up
-// (bluetoothd, wifid, biometrickitd, audiomxd) are intentionally left enabled on-demand.
+// (wifid, biometrickitd, audiomxd) are intentionally left enabled on-demand.
 // So are nanoregistryd and liveactivitiesd, which this list had at first (launchdReenabledLabels
 // has what needs them): without the former tccd and mobiletimerd hung in NanoRegistry from their
 // start on, and the Clock's messages to mobiletimerd lay unread for an hour.
@@ -450,7 +450,7 @@ var launchdConstrainedDisabledLabels = []string{
 	// 29-slot host never has room for them: launchd then spends its time on spawns the process
 	// budget turns down (seen: each refused every few seconds for minutes), and SpringBoard
 	// waits on launchd behind them. None is on the Home Screen's path. Not here, though they churn
-	// as much: bluetoothd, wifid, WirelessRadioManager, biometrickitd (Face ID: without it the Home
+	// as much: wifid, WirelessRadioManager, biometrickitd (Face ID: without it the Home
 	// Screen came 18 s sooner, and SpringBoard's main thread then stood still for good in BiometricKit,
 	// waiting for a lock, at the first app opened; a phone, 2 boots of 2) and
 	// mobileactivationd (see launchdDisabledLabels), mDNSResponder (idroid-dns resolves
@@ -478,6 +478,11 @@ var launchdConstrainedDisabledLabels = []string{
 	// and with no slot for it a timer's alert stayed silent (a phone). There are no receivers to find:
 	// mDNSResponder does not run here.
 	"com.apple.airplayd",
+	// There is no Bluetooth chip (see kern.hv_vmm_present in ikernel): it only says so. SpringBoard's main thread
+	// waits for that before the Home Screen, up to 47 s with no slot for it: icons after 50 to 65 s with it, 41 to 47
+	// without (a phone, 3 starts each). Settings shows its switch greyed out. The audio server's plug-in, which looks
+	// for it again and again without a pause, goes with it (setBluetoothAudioPlugin).
+	"com.apple.bluetoothd",
 }
 
 // What an alarm or timer of the Clock needs, one after another. launchd starts a job again only
@@ -491,17 +496,27 @@ var launchdConstrainedDisabledLabels = []string{
 //
 // And two the boot waits for on SpringBoard's main thread, 6 to 10 s each time one had been ended for room a
 // moment before: audiomxd (liveactivitiesd asks it as it starts) and MobileGestaltHelper.
+//
+// And three more it waits for there. Each was mostly refused once, for want of a slot that came free within a second
+// or two, and the Home Screen then stood still for the rest of the 10 s, or of 20 (18 starts on a phone: 103 s for
+// manageddeviced, 90 mobileactivationd, 62 installcoordinationd).
+//
+// And the keyboard's service: an app whose text field is tapped stands still until it runs.
 var launchdConstrainedRetryLabels = map[string]bool{
+	"com.apple.TextInput.kbd":                  true,
 	"com.apple.audiomxd":                       true,
 	"com.apple.biometrickitd.pearl":            true,
 	"com.apple.containermanagerd.system":       true,
 	"com.apple.fontservicesd":                  true,
 	"com.apple.iconservices.iconservicesagent": true,
+	"com.apple.installcoordinationd":           true,
 	"com.apple.itunesstored":                   true,
 	"com.apple.linkd":                          true,
 	"com.apple.liveactivitiesd":                true,
+	"com.apple.manageddeviced":                 true,
 	"com.apple.mediaparserd":                   true,
 	"com.apple.mediaplaybackd":                 true,
+	"com.apple.mobileactivationd":              true,
 	"com.apple.mobilegestalt.xpc":              true,
 }
 
@@ -556,7 +571,7 @@ func dropServiceBundles(doc map[string]any, ids []string) []string {
 	return slices.Sorted(maps.Keys(missing))
 }
 
-const launchdConstrainedStampSuffix = "constrained-v22\n"
+const launchdConstrainedStampSuffix = "constrained-v27\n"
 
 func launchdPruneStamp(constrainedProcs bool) string {
 	if constrainedProcs {
@@ -650,6 +665,11 @@ func pruneLaunchdCacheFor(root string, constrainedProcs bool) error {
 	}
 	if err := writeFileAtomic(cachePath, out); err != nil {
 		return fmt.Errorf("write launchd.plist: %w", err)
+	}
+	if !isMac(root) {
+		if err := setBluetoothAudioPlugin(root, !constrainedProcs || watch); err != nil {
+			return err
+		}
 	}
 	return writeFileAtomic(stampPath, []byte(wantStamp))
 }

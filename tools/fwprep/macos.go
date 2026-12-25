@@ -796,7 +796,7 @@ func applyMacLaunchdPruning(root string) error {
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
-	if err := disableMacBluetoothAudioPlugin(root); err != nil {
+	if err := setBluetoothAudioPlugin(root, false); err != nil {
 		return err
 	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
@@ -809,22 +809,25 @@ func applyMacLaunchdPruning(root string) error {
 	return os.Chmod(stampPath, 0o444)
 }
 
-// disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
-// HAL scan directory because com.apple.bluetoothd is pruned on macOS: otherwise the
-// plugin spins at ~40% CPU and leaks XPC objects retrying bluetoothd with zero backoff.
-func disableMacBluetoothAudioPlugin(root string) error {
+// setBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of the audio server's HAL scan
+// directory where com.apple.bluetoothd is pruned (macOS, and iOS on constrained hosts), and back
+// where it is not (on). Without bluetoothd the plugin retries it with zero backoff: ~40% CPU and
+// leaked XPC objects in macOS's coreaudiod, 16% of a core in iOS's audiomxd and 80% in launchd.
+func setBluetoothAudioPlugin(root string, on bool) error {
 	src := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")
+	dst := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver")
+	if on {
+		src, dst = dst, src
+	}
 	if _, err := os.Stat(src); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	dstDir := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled")
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	dst := filepath.Join(dstDir, "BTAudioHALPlugin.driver")
 	if err := os.RemoveAll(dst); err != nil {
 		return err
 	}
