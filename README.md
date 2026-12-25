@@ -1,6 +1,10 @@
 <h1 align="center">iDroid for HarmonyOS NEXT</h1>
 
 <p align="center">
+  <b>English</b> · <a href="README.fr.md">Français</a> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
   An unofficial port of <a href="https://github.com/tiann/iDroid">iDroid</a> to HarmonyOS NEXT:<br>
   run unmodified iOS natively on a Huawei phone, inside an ordinary app.<br>
   No flashing. No root. No CPU emulation.
@@ -24,8 +28,9 @@ Apple's XNU kernel and answers the system calls, Mach IPC and IOKit requests of 
 which run as ordinary Linux processes. The ideas, `ikernel`, `fwprep` and the GPU stack are the
 upstream authors' work; this fork adds what is needed to make them run on **HarmonyOS NEXT**.
 
-> **Work in progress, research-grade.** iOS boots to the Home Screen on one test device and a
-> few apps open. Most apps still do not. Do not expect a usable phone yet.
+> **Work in progress, research-grade.** On one test device iOS boots to the Home Screen, usually
+> within a minute, draws on the phone's GPU, and Settings, Notes, Clock and Photos open. Other apps
+> are untested or do not work yet. Do not expect a usable phone.
 > This repository contains no Apple software: the app downloads the firmware directly from
 > Apple's servers onto your device.
 
@@ -55,17 +60,28 @@ Details, file by file: [docs/harmonyos-droitong.md](docs/harmonyos-droitong.md).
 ## Status
 
 Test device: **Huawei Pura X (`VDE-AL10`)**, Kirin 9020, 16 GB RAM, HarmonyOS 7.0.0.111,
-DroiTong with Android 16 / API 36, Linux 6.6.98.
+DroiTong with Android 16 / API 36, Linux 6.6.98. State of 2026-12-25 (test build 671).
 
 | | |
 | --- | --- |
 | Device check, firmware download and preparation | Works. 10.8 GB firmware prepared, Data volume formatted. |
 | `launchd` and the core iOS 27.2.1 stack | Boots. FIPS self-tests, `SpringBoard`, `backboardd`, `installd`, `securityd` and the rest start with no iOS crash. |
 | Display, touch, audio, volume | Up: real iOS boot logo and Home Screen on the phone's display. |
-| Home Screen | **Reached.** |
-| Opening apps | **Partial.** Settings and Clock opened. In a run of five apps (Settings, Notes, Clock, Calendar, Photos) only Clock opened: the others hit RunningBoard's 20 s scene-create watchdog while their services waited for a process slot. |
-| Hardware graphics | Works on the Maleoon 920: iOS's whole screen, about 50 frames a second when scrolling Settings, fewer as apps open. In 8 starts 29 of 32 app launches succeeded. |
+| Home Screen | **Works.** Its icons appear about 35 to 60 s after the start. It took 2 to 3½ minutes on 2026-12-22. |
+| Opening apps | **Settings, Notes, Clock and Photos open**: 16 of 16 launches in 4 starts. Calendar, Safari, the other built-in apps and third-party apps have not been tested properly. |
+| Clock | Timers and alarms show their alert and ring, usually 3 to 15 s late. |
+| Search | Opens when pulled down, also after apps have been used (7 of 8 tries). |
+| Keyboard | Works in Settings' search field, also after a timer has rung (7 of 7). Other apps are not tested. |
+| Hardware graphics | Works on the Maleoon 920: iOS's whole screen, 51 to 56 frames a second when scrolling Settings, often under 20 while an app opens. |
+| Bluetooth | Left out: the container gives iOS no Bluetooth chip. Its switch in Settings is greyed out. |
 | Other HarmonyOS devices | Untested. |
+
+Known problems on this phone:
+
+- An app opened while a timer is ringing often gets no keyboard, or does not open.
+- Notes can take over 12 s to appear right after typing in another app.
+- Some starts are slower than others, as iOS waits for services that have no process slot yet.
+- The Weather and Calendar widgets stay blank, and some buttons in Photos were drawn wrong when last looked at.
 
 ## What has been done
 
@@ -94,8 +110,8 @@ signing lock is now held across `fork()` as well.
 watched ports, XNU-style dirty tracking (clean idle-exit daemons go first), protected core
 daemons, and a pruned `launchd` job list for constrained hosts (`fwprep job
 -constrained-procs`). Together they took `launchd` from being killed within 75 seconds to
-staying up, and the phone to the Home Screen. It still evicts hundreds of processes in a few
-minutes, which is what swapping is meant to end.
+staying up, and the phone to the Home Screen. What does not fit is swapped out where possible
+(next point) and ended otherwise.
 
 **6. Process swapping** ([docs/process-swapping-plan.md](docs/process-swapping-plan.md)):
 
@@ -105,23 +121,37 @@ minutes, which is what swapping is meant to end.
 | 1. Freeze and thaw in place | Stop every thread at a safe point and rewind blocked calls to their trap instruction. | Done. 588 of 603 freezes on the phone succeeded in 2–4 ms with no crash; the 15 failures were workloop sync waits, fixed in phase 2. |
 | 2. Serialize kernel state | A swap record (kqueues, workqueues, psynch, ulock, IOKit, memory entries, sockets, signals and more), torn down and rebuilt in place. | Done. 353 of 353 freezes rebuilt and verified. |
 | 3. Real swap | Memory into memfds, descriptors handed to `launchd`'s process, silent exit, fork-from-`launchd` restore. | Done. Swap-in takes 85–210 ms; `distnoted`, `tccd`, `keybagd` and `notifyd` come back and keep answering. |
-| 4. Triggers and budget | Wake on message, signal, timer or socket data; swapping as the budget's first choice, eviction as the fallback. | Written. 7-minute run: 33 swap-outs, 29 swap-ins on demand, none failed, no host fault, no guest crash. |
-| 5. Hardening | Guest and ABI tests for restartable calls; soak runs. | Not started. |
+| 4. Triggers and budget | Wake on message, signal, timer or socket data; swapping as the budget's first choice, eviction as the fallback. | Done, and in use in every build since. Fixed on the way: a message lost while a process was being swapped out (a timer rang without sound), and a screen frozen by a swapped-out service. |
+| 5. Hardening | Guest and ABI tests for restartable calls; soak runs. | Mostly to do. |
 
 **7. Opening apps.** RunningBoard's watchdog terminations are not enforced (as under a
-debugger), the app being opened and the services it waits on get slots first, and idle core
-daemons may be swapped out but not killed when someone is waiting. Settings now opens and stays
-open (102 swap-outs and 97 swap-ins in that run, no failed restore, no crash).
+debugger), the app being opened and the services it waits on get slots first, and a service the
+person is waiting for is swapped back in before others. In an early run of five apps only Clock
+opened; now Settings, Notes, Clock and Photos do, one after another.
 
-**8. A developer link** (`scripts/devlink.py`, `DevLink.java`): logs, live log, APK updates,
+**8. A faster start.** Services keep their slot until they have answered SpringBoard, the shared
+cache's code is scanned once per app update instead of at every start, and services that only cost
+time on this phone, such as Bluetooth's, are left out.
+
+**9. iOS on the Maleoon 920.** Shaders are rewritten to do without 64-bit integers, two of Core
+Animation's compute kernels run as render passes, and full-screen passes are no longer restarted
+in the middle. Settings scrolls at over 50 frames a second: the CPU gave about 25, and the first GPU
+build 5. After two starts in a row that never reach the Home Screen, iOS falls back to the CPU (not
+yet tried on a phone).
+
+**10. Timers, Search and the keyboard.** A timer or alarm needs about 15 programs one after another
+to show its alert and play its sound; slots are now freed for them shortly before it is due, and
+given back once it has rung. Search and the keyboard get a slot when the person asks for them.
+
+**11. A developer link** (`scripts/devlink.py`, `DevLink.java`): logs, live log, APK updates,
 screenshots, swap drills and a Home-button command over Wi-Fi, for a phone where ADB is not
 available.
 
 ## Roadmap
 
 The working checklist is [docs/harmonyos-roadmap.md](docs/harmonyos-roadmap.md). It holds the goals that make the
-port done (apps run reliably, better performance, faster boot), a milestone for each with what is known and what is
-left, and the GPU work, gated on a shader check.
+port done (apps run reliably, better performance, faster boot) and a milestone for each with what is known and what
+is left. Next come the problems listed above, then the rest of Apple's apps and the first third-party ones.
 
 ## Building
 
