@@ -110,6 +110,12 @@ final class Gpu {
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
                 if (!hasMacBundle) return Collections.emptyList();
             }
+            File unfinished = new File(home, UNFINISHED);
+            final int before = unfinished(Kernel.lines(unfinished), stamp(c));
+            if (before >= UNFINISHED_MOST) {
+                Log.w(TAG, "the GPU's last " + before + " boots never reached the Home Screen: drawing on the CPU");
+                return Collections.emptyList();
+            }
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
@@ -143,6 +149,10 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a.driver);
+                    if (a.adapt && a.probe == Probe.EXPERIMENTAL) {
+                        write(unfinished, (before + 1) + "\n" + stamp(c) + "\n");
+                        pending = unfinished;
+                    }
                     if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS)) {
                         try {
                             PosterCache.refresh(new File(home, "root"));
@@ -152,6 +162,14 @@ final class Gpu {
                     }
                     if (a.probe == Probe.SERVICES) return serviceOptions(home, true, enableCamera);
                     List<String> o = options(c, home, a.small, enableCamera);
+                    if (a.adapt && a.probe == Probe.EXPERIMENTAL) {
+                        // Two more of Core Animation's kernels as render passes, on the Maleoon 920: the soft
+                        // edge under a title bar and over a tab bar took 155 of a frame's 195 ms (an imageblock
+                        // in threadgroup memory), a frame without them 15. Not CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR
+                        // with CA_DISABLE_LUMA_COMPUTE as well: backboardd then faults as an app opens.
+                        Collections.addAll(o, "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
+                                "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
+                    }
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -264,10 +282,17 @@ final class Gpu {
     private static List<Attempt> attempts(Context c, File home, Device device) {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
-        return attempts(device, drivers(c, home), shim, appsOnly);
+        // HarmonyOS's own phones (the Maleoon 920) draw the window server's whole screen as well.
+        boolean screen = dev.idroid.panel.compat.HostCapabilities.usesConstrainedProcessBudget(c);
+        return attempts(device, drivers(c, home), shim, appsOnly, screen);
     }
 
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly) {
+        return attempts(device, drivers, shim, appsOnly, false);
+    }
+
+    /** `screen`: through the adapter a phone's window server composites on the GPU too, not the apps alone. */
+    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly, boolean screen) {
         List<Attempt> order = new ArrayList<>();
         for (Driver driver : drivers) {
             Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
@@ -276,7 +301,7 @@ final class Gpu {
         // Try the system driver with the adapter before settling for a services-only
         // phone boot. The small floor cannot promise the iOS compositor's blends.
         if (shim && device == Device.PHONE)
-            order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
+            order.add(new Attempt(Driver.SYSTEM, true, true, screen && !appsOnly ? Probe.EXPERIMENTAL : Probe.APPS));
         for (Driver driver : drivers) {
             if (device == Device.WATCH)
                 order.add(new Attempt(driver, true, false, Probe.APPS));
@@ -363,12 +388,40 @@ final class Gpu {
     /** Records the driver that took the device, with this package's and this system's stamp. */
     private static void remember(Context c, File home, Driver drv) {
         if (home == null) return;
-        String record = drv.id + "\n" + stamp(c) + "\n";
-        try (OutputStream out = new FileOutputStream(new File(home, DRIVER))) {
+        write(new File(home, DRIVER), drv.id + "\n" + stamp(c) + "\n");
+    }
+
+    private static void write(File f, String record) {
+        try (OutputStream out = new FileOutputStream(f)) {
             out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {
-            Log.w(TAG, "cannot record the GPU's driver", e);
+            Log.w(TAG, "cannot write " + f.getName(), e);
         }
+    }
+
+    /**
+     * Beside the root: how many boots in a row drew the whole screen through the adapter and never reached
+     * the Home Screen, and the stamp they had. After UNFINISHED_MOST of them iOS draws on the CPU, until
+     * another package or system comes. Not after one: the person may have closed the app meanwhile.
+     */
+    private static final String UNFINISHED = "gpu-unfinished";
+    static final int UNFINISHED_MOST = 2;
+    private static volatile File pending;
+
+    static int unfinished(List<String> record, String stamp) {
+        if (record.size() != 2 || !stamp.equals(record.get(1))) return 0;
+        try {
+            return Math.max(0, Integer.parseInt(record.get(0)));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /** iOS's Home Screen is there: the GPU's boot went well. */
+    static void reachedHome() {
+        File f = pending;
+        pending = null;
+        if (f != null) f.delete();
     }
 
     /** This package's install (its last update) and this system's build, the drivers' both. */

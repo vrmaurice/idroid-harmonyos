@@ -11,6 +11,7 @@
 // Java (DisplayLink) says what the layer lies on and where; a thread here serves the link.
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
+#include <android/hardware_buffer_jni.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <android/surface_control.h>
@@ -486,6 +487,61 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
   ASurfaceTransaction_delete(t);
 }
 
+// ---- the panel's own drawing in place of a layer (setCanvas) ----
+//
+// HarmonyOS's Android container (AnCo, on the VDE-AL10) puts no layer of an ASurfaceControl on the
+// screen, though it takes their transactions and releases their buffers. There the view draws each
+// picture into its own surface (DisplayLink.onBuffer), as it does those of the panel link.
+static int g_canvas;            // under g_lock
+static jmethodID g_on_buffer;   // DisplayLink.onBuffer
+
+enum { kCanvasHeld = 2 };       // the pictures last drawn, which the screen may still be reading
+static struct { uint32_t seq; int held; } g_canvas_held[kCanvasHeld];  // the listener's
+
+static void canvas_forget(void) { memset(g_canvas_held, 0, sizeof g_canvas_held); }
+
+// Draws the picture once the GPU is done with it, and gives back the one before the last. The
+// buffer is the caller's to release. The listener's, without g_lock: the view asks things that take it.
+static void canvas_frame(AHardwareBuffer* buffer, int fence, uint32_t generation, uint32_t seq) {
+  if (fence >= 0) {
+    struct pollfd p = {fence, POLLIN, 0};
+    int n;
+    do n = poll(&p, 1, 500);
+    while (n < 0 && errno == EINTR);
+    if (n <= 0) LOGI("display link: frame %u is not done after 500 ms", seq);
+  }
+  if (fence >= 0) close(fence);
+  JNIEnv* env = NULL;
+  // Attached for good: a thread that comes and goes with each picture costs more than drawing it.
+  if ((*g_vm)->GetEnv(g_vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK &&
+      (*g_vm)->AttachCurrentThreadAsDaemon(g_vm, &env, NULL) != JNI_OK)
+    env = NULL;
+  if (env) {
+    jobject hardware = AHardwareBuffer_toHardwareBuffer(env, buffer);
+    if (hardware) {
+      (*env)->CallStaticVoidMethod(env, g_display_link, g_on_buffer, hardware);
+      if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+      }
+      (*env)->DeleteLocalRef(env, hardware);
+    }
+  }
+  if (g_canvas_held[0].held) release_frame(generation, g_canvas_held[0].seq, -1, 0);
+  memmove(g_canvas_held, g_canvas_held + 1, sizeof g_canvas_held - sizeof g_canvas_held[0]);
+  g_canvas_held[kCanvasHeld - 1].seq = seq;
+  g_canvas_held[kCanvasHeld - 1].held = 1;
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCanvas(JNIEnv* env, jclass cls, jboolean on) {
+  jmethodID method = (*env)->GetStaticMethodID(env, cls, "onBuffer", "(Landroid/hardware/HardwareBuffer;)V");
+  if (method == NULL) (*env)->ExceptionClear(env);
+  pthread_mutex_lock(&g_lock);
+  g_on_buffer = method;
+  g_canvas = on && method != NULL;
+  pthread_mutex_unlock(&g_lock);
+}
+
 static void forget_buffers(void) {
   for (int i = 0; i < kBuffers; ++i) {
     if (g_buffers[i].buffer) AHardwareBuffer_release(g_buffers[i].buffer);
@@ -501,6 +557,7 @@ static void serve(int fd) {
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
   g_layer_shown = 0;
+  canvas_forget();
   send_showing();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
@@ -569,7 +626,17 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
       if (b && g_layer) ++g_frames;
-      if (b && g_layer && !skip) {
+      if (b && g_layer && g_canvas && !skip) {
+        if (b->width != g_frame_width || b->height != g_frame_height) resized = 1;
+        g_frame_width = b->width, g_frame_height = b->height;
+        g_size_changed = 0;
+        AHardwareBuffer* buffer = b->buffer;
+        AHardwareBuffer_acquire(buffer);
+        const uint32_t generation = g_generation;
+        pthread_mutex_unlock(&g_lock);
+        canvas_frame(buffer, fence, generation, p.c);
+        AHardwareBuffer_release(buffer);
+      } else if (b && g_layer && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
         g_size_changed = 0;

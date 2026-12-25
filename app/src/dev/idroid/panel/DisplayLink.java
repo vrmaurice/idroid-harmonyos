@@ -2,6 +2,9 @@
 
 package dev.idroid.panel;
 
+import android.graphics.Bitmap;
+import android.graphics.ColorSpace;
+import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.view.Display;
 import android.view.Surface;
@@ -54,6 +57,22 @@ final class DisplayLink {
     /** The panel's rectangle on that surface, and whether the panel is on. */
     static synchronized void panel(PanelView view, int left, int top, int width, int height, boolean on) {
         if (view == owner) setPanel(left, top, width, height, on);
+    }
+
+    /**
+     * The panel's view draws the host's pictures itself, where the system puts no layer of an
+     * app's own on the screen (HarmonyOS's Android container). Before the host is there.
+     */
+    static void canvas(boolean on) {
+        if (LOADED) setCanvas(on);
+    }
+
+    /** A picture of the host's to draw (canvas), which it keeps until two more have come. The link's thread. */
+    private static void onBuffer(HardwareBuffer buffer) {
+        PanelView view = owner;
+        try (HardwareBuffer b = buffer) {
+            if (view != null) view.onGpuFrame(Bitmap.wrapHardwareBuffer(b, ColorSpace.get(ColorSpace.Named.SRGB)));
+        }
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
@@ -122,6 +141,8 @@ final class DisplayLink {
     private static native void setSurface(Surface surface, SurfaceControl parent);
 
     private static native void setFrameRate(float hz);
+
+    private static native void setCanvas(boolean on);
 
     private static native void setAlpha(float alpha);
 

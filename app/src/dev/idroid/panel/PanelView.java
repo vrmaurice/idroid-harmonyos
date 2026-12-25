@@ -1084,6 +1084,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         c.restore();
     }
 
+    /** A picture of the GPU's that this view draws (DisplayLink.canvas). The display link's thread. */
+    void onGpuFrame(Bitmap picture) {
+        if (picture == null) return;
+        synchronized (lock) {
+            frame = picture;
+        }
+        draw();
+    }
+
     // ---- the link (its reader thread) ----
 
     @Override
@@ -1106,7 +1115,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         boolean resized = false;
         synchronized (lock) {
-            if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
+            if (frame == null || frame.getWidth() != width || frame.getHeight() != height
+                    || frame.getConfig() == Bitmap.Config.HARDWARE) {
                 frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 resized = true;
             }

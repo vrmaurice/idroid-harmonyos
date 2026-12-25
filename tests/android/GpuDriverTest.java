@@ -25,6 +25,15 @@ public class GpuDriverTest {
         checkAttempt(phone.get(4), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(5), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        // HarmonyOS's phones composite through the adapter too, unless asked for the apps alone.
+        checkAttempt(Gpu.attempts(Device.PHONE, system, true, false, true).get(1),
+                Gpu.Driver.SYSTEM, true, true, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(Gpu.attempts(Device.PHONE, system, true, true, true).get(1),
+                Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        // Boots that never reached the Home Screen count for the package and system they were of.
+        if (Gpu.unfinished(Arrays.asList("2", "a b"), "a b") != 2 || Gpu.unfinished(Arrays.asList("2", "a b"), "c") != 0
+                || Gpu.unfinished(Arrays.asList("x", "c"), "c") != 0 || Gpu.unfinished(Arrays.asList(), "c") != 0)
+            throw new AssertionError("unfinished boots");
         // A package without the shim retains the wallpaper and camera path.
         List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
         if (bare.size() != 2) throw new AssertionError("unexpected attempt without shim");

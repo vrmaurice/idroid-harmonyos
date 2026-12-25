@@ -141,6 +141,13 @@ qualifies, the app retries the system driver with `M2V_SMALL_FLOOR=1` and
 The CPU compositor needs the same standard-gamut PNG snapshots in this mode
 as in services-only mode.
 
+On HarmonyOS (the Maleoon 920) that attempt draws the window server's whole screen
+too, unless the file `gpu-apps-only` is beside the root. The view draws the pictures
+itself, as the container shows no layer of an app's own, and the driver is given
+shaders without 64-bit integers (`gpu/host/spirv_int64.h`). After two boots in a row
+that never reach the Home Screen iOS draws on the CPU, until another package or
+system is installed.
+
 On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
 metal2vulkan through extensions or equivalent older commands. Device creation
 still checks features such as buffer device addresses, timeline semaphores

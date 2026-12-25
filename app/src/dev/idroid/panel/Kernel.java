@@ -142,6 +142,7 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
+        DisplayLink.canvas(dev.idroid.panel.compat.HostCapabilities.usesConstrainedProcessBudget(c));
         java.util.List<String> gpu = Gpu.start(c, home, display, camera);
         cmd.addAll(gpu);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");

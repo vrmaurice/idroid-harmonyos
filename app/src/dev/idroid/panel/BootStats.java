@@ -62,6 +62,7 @@ final class BootStats {
         if (ready < 0) {
             ready = now;
             Kernel.mark(this, now, "home screen ready");
+            Gpu.reachedHome();
         }
     }
 
