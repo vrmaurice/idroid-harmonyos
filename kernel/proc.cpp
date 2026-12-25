@@ -238,6 +238,8 @@ struct Table {
   int32_t max_procs;               // soft live-process cap for 32-proc capped hosts (0 = off)
   int32_t restoring;               // under lock: restore children (swap_in.cpp), live processes too
   std::atomic<int64_t> alarm_sound_ns;  // steady ns: a program of kSoundPrograms was last asked for while mobiletimerd ran
+  std::atomic<int64_t> sound_ns;       // steady ns: the audio server last wrote sound for the speaker (note_speaker_sound)
+  std::atomic<int64_t> sound_from_ns;  // ... and since when, without a pause of kSoundPauseNs
   std::atomic<int64_t> first_app_ns;  // steady ns of this boot's first app spawn (0: none yet)
   std::atomic<int64_t> app_asked_ns;  // steady ns: an app that opens in front was last asked for
   std::atomic<int64_t> search_ns;     // steady ns: Search was last seen pulled down (note_search_asked)
@@ -1165,6 +1167,8 @@ constexpr int64_t kRouteAnswerNs = 4000000000LL;
 // 29 of 29 slots were held, and mediaplaybackd was put off until the ringing was over. Not usermanagerd and
 // containermanagerd, which runningboardd asks before it starts any app: swapped out, usermanagerd had no
 // place again for 108 s, and no app opened (3 boots of 3).
+// Only until it is heard (alarm_sound_locked): SpringBoard asks for both as the alert shows, and kept out until
+// the next app opened, 50 to 58 s, InputUI was given up by RunningBoard (3 timers of 4 on a phone).
 constexpr char kAlarmYields[] = "PosterBoard,InputUI";
 // Of kAlarmPrograms, those done once ClockAngel shows the alert.
 constexpr char kAlarmDrewPrograms[] = "liveactivitiesd,usernotificationsd,chronod";
@@ -1216,14 +1220,32 @@ int64_t alarm_start_ns_locked(const char** why = nullptr, int64_t* event_ns = nu
   return newest;
 }
 
+// The alarm's sound, as the speaker's link sees it: heard, once it has played for 2 s (all that plays it runs
+// then), and over, once it has stopped (the person has dismissed it). Only sound that began at the alarm's time
+// counts, not music that played before. Under g->lock.
+constexpr int64_t kSoundPauseNs = 4000000000LL;
+enum class AlarmSound { kNone, kHeard, kOver };
+AlarmSound alarm_sound_locked(int64_t now) {
+  int64_t event = 0;
+  if (!alarm_start_ns_locked(nullptr, &event) || !event) return AlarmSound::kNone;
+  const int64_t from = g->sound_from_ns.load(std::memory_order_relaxed);
+  const int64_t last = g->sound_ns.load(std::memory_order_relaxed);
+  if (from < event + kAlarmNoticeNs - 1000000000LL || last - from < 2000000000LL) return AlarmSound::kNone;
+  return now - last >= kSoundPauseNs ? AlarmSound::kOver : AlarmSound::kHeard;
+}
+
 bool alarm_rings_locked(int64_t now) {
-  static std::atomic<int64_t> seen{0};
+  static std::atomic<int64_t> seen{0}, over{0};
   const char* why = "";
   const int64_t at = alarm_start_ns_locked(&why);
   // An app opened since: for 60 s of an alarm Notes had no slot for what it asks as it opens (2 boots of 3).
   int64_t opened = 0;
   for (const auto& p : g->procs)
     if (p.used && !p.exited && opens_in_front(p.path)) opened = std::max(opened, p.start_steady_ns);
+  if (at && alarm_sound_locked(now) == AlarmSound::kOver) {
+    if (over.exchange(at) != at) logf("ikernel: proc-budget: the alarm has rung: its programs give their slots back");
+    return false;
+  }
   if (at && now - at < (opened > at ? 10000000000LL : kAlarmHoldNs)) {
     if (at - seen.exchange(at) > 5000000000LL)
       logf("ikernel: proc-budget: an alarm or timer may ring (%s): its programs keep their slots", why);
@@ -1322,6 +1344,9 @@ int boot_path_pids(int32_t* out, int cap, int* nsystem = nullptr) {
   {
     shm::Hold h(g->lock);
     const bool rings = alarm_rings_locked(now);
+    // kbd runs once a keyboard has been asked for.
+    bool keyboard = false;
+    for (const auto& p : g->procs) keyboard = keyboard || (p.used && !p.exited && base_name(p.path) == "kbd");
     for (const auto& p : g->procs) {
       if (!p.used || p.exited) continue;
       const char* b = strrchr(p.path, '/');
@@ -1335,6 +1360,10 @@ int boot_path_pids(int32_t* out, int cap, int* nsystem = nullptr) {
         apps[napps++] = {p.pid, now};
       } else if (!booting() && !strcmp(b, "Spotlight") && search_shown(now)) {
         apps[napps++] = {p.pid, p.start_steady_ns};  // what is asked for to search with
+      } else if (!booting() && keyboard && (!strcmp(b, "InputUI") || !strcmp(b, "kbd"))) {
+        // The app's main thread waits for them as its keyboard comes up, and is not seen to: both stood 45 s
+        // behind containermanagerd_system, swapped out as they asked it, and the app behind them.
+        apps[napps++] = {p.pid, p.start_steady_ns};
       } else if (is_user_app(p.path) && !is_system_ui_app(p.path) && p.start_steady_ns > 0 &&
                  (now - p.start_steady_ns < kAppOpeningNs || p.start_steady_ns == front)) {
         // SpringBoard's own helpers are no app the person opened, though they start again all
@@ -1429,7 +1458,11 @@ thread_local bool t_helper_again = false;
 constexpr int64_t kSwapRefusedNs = 300000000000LL;  // a process that stayed is killed for 5 min
 // SpringBoard asks it at each app launch (AppRestrictions). Ended, it was started again at once or, more often
 // than not, put off for launchd's 10 s, in which no app opened: swapped out only.
-constexpr char kLaunchPrograms[] = "manageddeviced";
+//
+// And the keyboard's service. InputUI, which draws the keyboard, asks it, and the app's main thread waits for
+// InputUI: with no slot for it a tap on Settings' search field froze Settings for good (6 taps of 6 on a phone),
+// and so did its end 10 s after a tap that had worked, once Settings was in front again.
+constexpr char kLaunchPrograms[] = "manageddeviced,kbd";
 // SpringBoard, the apps and each other ask these all the time: ended 23 times a boot, mostly for one another, each
 // was asked for again within 9 s, and SpringBoard stood waiting for it. No swap-out helps, a timer of theirs is
 // always due within seconds. Once the first app has opened they are the last to go, and only where `spare` gives
@@ -1541,11 +1574,16 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
   // app, each was wanted back by that very app seconds later and its launch waited for the
   // restore (on the phone: lsd 10 times, cfprefsd, distnoted, containermanagerd 8 in one run).
   // The list is the tuning's `keep` (kDefaultKeep); swap_core=0 turns tier 4 off.
+  bool heard = false;
+  if (t_ring_spawn) {
+    shm::Hold h(g->lock);
+    heard = alarm_sound_locked(now) != AlarmSound::kNone;
+  }
   auto swappable = [&](const Proc& p, std::string_view base) {
     if (!for_app || !tune().swap_core || base == "launchd" || base == "runningboardd" || base == "logd" ||
         base == "xpcproxy")
       return false;
-    if (in_name_list(tune().keep, base) && !(t_ring_spawn && in_name_list(kAlarmYields, base))) return false;
+    if (in_name_list(tune().keep, base) && !(t_ring_spawn && !heard && in_name_list(kAlarmYields, base))) return false;
     for (int i = 0; i < nspared; ++i)
       if (spared[i] == p.pid) return false;
     return true;
@@ -1712,6 +1750,12 @@ int shed_for_proc_budget(int target_live, bool urgent, bool force = false, bool 
       int from_vip = 0;
       const int recent = proxy ? 0 : ipc::waiting_for(victims[i].pid, now - kWaitingNs, &oldest, vip, nvip, &from_vip);
       const bool appex = vp.find(".appex/") != std::string_view::npos;
+      // Someone types: the keyboard goes for the next app only.
+      if (!t_own_app_spawn && base_name(victims[i].path) == "kbd" &&
+          now - ipc::vip_in_ns(victims[i].pid) < tune().served_vip_s * 1000000000LL) {
+        note(why_asked, victims[i].path);
+        continue;
+      }
       // One held for the alarm goes only once it has answered: nothing sent to it for 2 s. What it left
       // unread longer than that it is not about to answer.
       if (victims[i].held && !t_last_spawn && now - ipc::vip_in_ns(victims[i].pid) < 2000000000LL) {
@@ -2231,6 +2275,7 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
     // So does manageddeviced: SpringBoard's main thread asks it (AppRestrictions) at each app launch,
     // on a queue, which ipc::blocking_at does not see. Put off, it came 10 to 30 s after the tap and
     // the app never opened (Clock, 3 boots of 9). It is not one of `spare`: the slot is not kept for it.
+    // And the keyboard's service (kLaunchPrograms).
     // And while an alarm rings what it rings with: put off, they rang 10 s late. And what plays its sound
     // (kSoundPrograms). UserEventAgent, which tells launchd that an alarm is due, and mobiletimerd were put
     // off for as long as iOS ran (see shed_for_proc_budget); they can wait until an app just opened has what
@@ -2244,11 +2289,13 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
       shown = rings && alarm_shown_locked(steady_now_ns());
     }
     const bool alarm = rings && !shown && spawn_in_list(kAlarmPrograms, what, label);
-    const bool first = !booting() && (alarm || spawn_in_list("manageddeviced", what, label) ||
+    const bool first = !booting() && (alarm || spawn_in_list(kLaunchPrograms, what, label) ||
                                       spawn_in_list(kSoundPrograms, what, label) ||
                                       (spawn_in_list("UserEventAgent,UserEventAgent-System,mobiletimerd", what, label) &&
                                        steady_now_ns() - newest_app_start_ns() >= 15000000000LL));
-    blocking = blocking || alarm;
+    // For the keyboard's service the app's main thread stands still, though ipc::blocking_at does not see it:
+    // refused at once with nothing to shed, it came 5 s after the tap, while pasted, asked for next, got a slot.
+    blocking = blocking || alarm || (!booting() && spawn_in_list("kbd", what, label));
     alert = alarm;
     if (spawn_in_list(tune().spare, what, label) || first) {
       demand = std::max(demand, 1);
@@ -3603,13 +3650,15 @@ bool take_restore_place(int32_t keep_pid, int tries, long long waited_ms) {
   if (!g) return false;
   if (g->max_procs > 0 && !ipc::serves_blocking(keep_pid)) {
     // The slots kept for an alarm that rings (see ensure_proc_budget_before_spawn): the keyboard and the
-    // wallpaper, swapped out to make them, were back in 1 to 6 s later. The swapper asks again.
+    // wallpaper, swapped out to make them, were back in 1 to 6 s later. The swapper asks again, and has them back
+    // once the alarm is heard.
     shm::Hold h(g->lock);
     const Proc* p = by_pid(keep_pid);
     const std::string_view base = p ? base_name(p->path) : std::string_view();
     int live = g->restoring;
     for (const auto& q : g->procs) live += q.used && !q.exited && !q.swapped;
     if (p && live >= g->max_procs + 2 - kAlarmRoom && alarm_rings_locked(steady_now_ns()) &&
+        !(in_name_list(kAlarmYields, base) && alarm_sound_locked(steady_now_ns()) == AlarmSound::kHeard) &&
         !opens_in_front(p->path) && base != "UserEventAgent" && !in_name_list(kAlarmPrograms, base) &&
         !in_name_list(kSoundPrograms, base) && (base == "wifid" || !in_name_list(kAlarmAskedPrograms, base)))
       return false;
@@ -3656,7 +3705,8 @@ bool take_restore_place(int32_t keep_pid, int tries, long long waited_ms) {
   // timer ended, waited 24 s for a place, and its alert never showed.
   // Once the alert is up its sound's programs do not give way to it any more: for UserEventAgent's next timer
   // mediaplaybackd was swapped out 17 s into the ringing, and nothing was heard.
-  bool rings, alert = false, ring = false;
+  // What gave way to the alarm takes its slot back from what the alarm has asked and drawn with (yielded).
+  bool rings, alert = false, ring = false, yielded = false;
   // Once the first app has opened, what those wait for makes room as an app does: manageddeviced at once, as its
   // start would, any other after 3 s. Swapped out rather than ended, manageddeviced had no place for 15 s after a
   // tap in the mean, and 97 s at worst (APKs 621 to 625).
@@ -3686,18 +3736,25 @@ bool take_restore_place(int32_t keep_pid, int tries, long long waited_ms) {
                        !in_name_list(kAlarmRoutePrograms, base_name(p->path))) ||
                       (for_vip && !in_name_list(kAlarmYields, base_name(p->path)) &&
                        !(shown && base_name(p->path) == "wifid"))));
+    // Whoever asks: with SpringBoard's requests alone it came back after the sound only (2 timers of 2 on APK 669).
+    // It still does where all the slots serve the alert (2 of 3 on APK 670).
+    yielded = rings && p && in_name_list(kAlarmYields, base_name(p->path)) &&
+              alarm_sound_locked(steady_now_ns()) == AlarmSound::kHeard;
   }
   const bool blocking = ipc::serves_blocking(keep_pid) || ring || screen;
   if (blocking) logf("ikernel: proc-budget: pid %d is wanted back, holding the screen up", keep_pid);
   else if (for_vip) logf("ikernel: proc-budget: pid %d is wanted back by a process the person waits on", keep_pid);
+  else if (yielded && tries % 10 == 0)
+    logf("ikernel: proc-budget: pid %d gave way to the alarm, which is heard now: it asks for its slot again", keep_pid);
   t_app_spawn = blocking || launch;
   t_boot_starved = blocking || (launch && tries >= 3);
   t_blocking = blocking;
   t_alert_spawn = alert;
-  t_ring_spawn = ring;
+  t_ring_spawn = ring || yielded;
   t_no_swap_shed = true;
   // What room() asks and no more: the shed counts the processes alone, without the claims.
-  const int shed = shed_for_proc_budget(g->max_procs + 2 - claims, true, true, for_vip || blocking, for_vip || blocking);
+  const bool person = for_vip || blocking || yielded;
+  const int shed = shed_for_proc_budget(g->max_procs + 2 - claims, true, true, person, person);
   t_no_swap_shed = false;
   t_app_spawn = t_boot_starved = t_blocking = t_alert_spawn = t_ring_spawn = false;
   if (shed > 0) {
@@ -3713,6 +3770,15 @@ bool take_restore_place(int32_t keep_pid, int tries, long long waited_ms) {
   mark(false);
   if (!took) give_restore_place();
   return took;
+}
+
+// The audio server wrote sound for the speaker (some 100 times a second while there is any).
+void note_speaker_sound() {
+  if (!g) return;
+  const int64_t now = steady_now_ns();
+  if (now - g->sound_ns.load(std::memory_order_relaxed) >= kSoundPauseNs)
+    g->sound_from_ns.store(now, std::memory_order_relaxed);
+  g->sound_ns.store(now, std::memory_order_relaxed);
 }
 
 void give_restore_place() {

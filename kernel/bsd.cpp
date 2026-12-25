@@ -2241,7 +2241,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // As under a debugger, the watchdog is not enforced; any other reason ends the process.
         // Nor does ClockAngel, which draws the Clock's alerts, keep running: SpringBoard starts it afresh for
         // the next one, but asked the one RunningBoard had given up, and no alert showed (2 timers of 2).
-        if (a[1] == 10 && a[2] == 0x8badf00dULL && !proc::is_named(static_cast<int32_t>(a[0]), "ClockAngel")) {
+        // Nor the keyboard's InputUI a second time: RunningBoard, which took it for ended at the first, waited for
+        // it to launch again and gave it up every 20 to 30 s for as long as iOS ran. Ended, it is started afresh.
+        static std::atomic<int32_t> spared_keyboard{-1};
+        const bool again = a[1] == 10 && a[2] == 0x8badf00dULL &&
+                           proc::is_named(static_cast<int32_t>(a[0]), "InputUI") &&
+                           spared_keyboard.exchange(static_cast<int32_t>(a[0])) == static_cast<int32_t>(a[0]);
+        if (a[1] == 10 && a[2] == 0x8badf00dULL && !again &&
+            !proc::is_named(static_cast<int32_t>(a[0]), "ClockAngel")) {
           logf("ikernel: terminate_with_payload: watchdog not enforced: pid %d keeps running",
                static_cast<int32_t>(a[0]));
           char unread[2048];

@@ -35,6 +35,7 @@
 #include "sensors.h"
 #include "log.h"
 #include "pidfd.h"
+#include "proc.h"
 #include "shm.h"
 #include "torch.h"
 #include "wifi.h"
@@ -754,6 +755,7 @@ void* audio_main(void* arg) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
         break;
       }
+      if (format[0]) proc::note_speaker_sound();
       if (!format[0]) {
         uint32_t f[4] = {};
         if (r == sizeof f) memcpy(f, record.data(), sizeof f);

@@ -92,6 +92,7 @@ int32_t guest_pgid_of_host(int32_t host_pgid);
 int task_of_pid(int32_t pid);  // -1: no such process
 int32_t host_pid_of(int32_t pid);  // -1: no such process
 bool is_named(int32_t pid, const char* name);  // whether its program's file has that name
+void note_speaker_sound();  // sound goes to the speaker now: a ringing alarm is heard
 int32_t guest_pid_of(int32_t host_pid);  // -1: not a guest process
 int32_t guest_pid_of_signal_safe(int32_t host_pid);  // lock-free scan safe inside signal handlers
 void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT
