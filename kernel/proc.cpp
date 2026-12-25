@@ -239,6 +239,8 @@ struct Table {
   int32_t restoring;               // under lock: restore children (swap_in.cpp), live processes too
   std::atomic<int64_t> alarm_sound_ns;  // steady ns: a program of kSoundPrograms was last asked for while mobiletimerd ran
   std::atomic<int64_t> first_app_ns;  // steady ns of this boot's first app spawn (0: none yet)
+  std::atomic<int64_t> app_asked_ns;  // steady ns: an app that opens in front was last asked for
+  std::atomic<int64_t> search_ns;     // steady ns: Search was last seen pulled down (note_search_asked)
   BudgetShed budget_shed[kBudgetShedHistory];  // under lock
   BudgetWait budget_wait[kBudgetWaits];        // under lock
   BudgetTune tune;                             // written under lock, read without
@@ -1052,6 +1054,30 @@ bool is_system_ui_app(const char* what) {
   return false;
 }
 
+// Whether the person has Search pulled down, as far as is seen here: SpringBoard asked for Spotlight as it does
+// for one on screen, in the last app_vip_s, and no app has been opened since. No lock: read while shedding.
+bool search_shown(int64_t now) {
+  const int64_t at = g ? g->search_ns.load(std::memory_order_relaxed) : 0;
+  return at && at > g->app_asked_ns.load(std::memory_order_relaxed) && now - at < tune().app_vip_s * 1000000000LL;
+}
+
+// Spotlight is asked for. Refused, SpringBoard asks again about twice a second as long as nobody needs it (3
+// times in 0.4 s at most in 13 of 14 boots on the phone), and 8 to 12 times a second while Search is pulled down,
+// with a blurred Home Screen and no field to type in. Also where a slot is free: started for that by chance, it
+// was ended again 2 s later. Only launchd's spawns come here, one at a time (the spawn gate).
+void note_search_asked() {
+  constexpr int kAsks = 4;
+  static int64_t asked[kAsks];
+  static int next = 0;
+  const int64_t now = steady_now_ns();
+  const int64_t first = asked[next];  // kAsks - 1 asks after it, this is the kAsks-th
+  asked[next] = now;
+  next = (next + 1) % kAsks;
+  if (!first || now - first > 400000000LL) return;
+  if (!search_shown(now)) logf("ikernel: proc-budget: Search is pulled down: Spotlight opens as an app does");
+  g->search_ns.store(now, std::memory_order_relaxed);
+}
+
 // One of SpringBoard's helpers that the tuning's `keep` does not hold (Spotlight, Siri, widgets;
 // not the wallpaper or the keyboard): nothing the person waits on waits on it.
 // Only once the person has opened an app this boot: during boot SpringBoard waits on them (a
@@ -1060,6 +1086,7 @@ bool is_system_ui_app(const char* what) {
 bool is_yielding_helper(const char* path) {
   if (!is_system_ui_app(path) || !g || g->first_app_ns.load(std::memory_order_relaxed) == 0) return false;
   const char* b = strrchr(path, '/');
+  if (!strcmp(b ? b + 1 : path, "Spotlight") && search_shown(steady_now_ns())) return false;
   return !in_name_list(tune().keep, b ? b + 1 : path);
 }
 
@@ -1081,9 +1108,11 @@ bool is_user_app(const char* what) {
 }
 
 // An app that comes to the front when it opens. ClockAngel does not: the Clock starts it with a timer,
-// to show its alert, and the Clock, taken for an app left behind, was ended on screen.
+// to show its alert, and the Clock, taken for an app left behind, was ended on screen. Nor do the hidden apps that
+// draw a part of another one (StickerPickerService, the keyboard's): Search, which has it started, was ended for it.
 bool opens_in_front(const char* path) {
-  return is_user_app(path) && !is_system_ui_app(path) && base_name(path) != "ClockAngel";
+  return is_user_app(path) && !is_system_ui_app(path) && base_name(path) != "ClockAngel" &&
+         !base_name(path).ends_with("Service");
 }
 
 // What rings the Clock's timers and alarms. mobiletimerd, which launchd starts for one that is due, asks
@@ -1304,6 +1333,8 @@ int boot_path_pids(int32_t* out, int cap, int* nsystem = nullptr) {
         // powerd, swapped out, came back after 49 s, and the timer had not rung. While one rings, what plays
         // its sound too: mediaplaybackd's request to containermanagerd_system lay for a minute.
         apps[napps++] = {p.pid, now};
+      } else if (!booting() && !strcmp(b, "Spotlight") && search_shown(now)) {
+        apps[napps++] = {p.pid, p.start_steady_ns};  // what is asked for to search with
       } else if (is_user_app(p.path) && !is_system_ui_app(p.path) && p.start_steady_ns > 0 &&
                  (now - p.start_steady_ns < kAppOpeningNs || p.start_steady_ns == front)) {
         // SpringBoard's own helpers are no app the person opened, though they start again all
@@ -2159,6 +2190,9 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
     int64_t none = 0;
     g->first_app_ns.compare_exchange_strong(none, steady_now_ns());
   }
+  if (opens_in_front(what)) g->app_asked_ns.store(steady_now_ns(), std::memory_order_relaxed);
+  const bool spotlight = is_system_ui_app(what) && base_name(what) == "Spotlight";
+  if (spotlight && !booting()) note_search_asked();
   if (self().pid == 1) poll_children_status();
   int live = count_live_procs();
   // The last slots are the alarm's while one rings: videocodecd and datamigrator, for which nobody waited,
@@ -2186,6 +2220,8 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
   // processes outlive their grace. Shedding down to the soft cap here instead made every
   // spawn past it cost a kill, whose victim launchd then started again (an endless loop).
   if (live < hard_cap) return true;
+
+  const bool search = spotlight && !booting() && search_shown(steady_now_ns());
 
   const char* label = argv && argv[0] && argv[1] ? argv[1] : (what ? what : "fork");
   bool spare_spawn = false, alert = false, ring = false;
@@ -2345,7 +2381,9 @@ bool ensure_proc_budget_before_spawn(const char* what, char* const* argv = nullp
       t_alert_spawn = alert;
       t_ring_spawn = ring;
       t_last_spawn = last;
-      t_own_app_spawn = app && opens_in_front(what);  // a helper leaves no app behind
+      // A helper leaves no app behind, but Search does: the app opened last is not in front of it. It goes only
+      // where nothing else does.
+      t_own_app_spawn = app && (opens_in_front(what) || (search && round > 0));
       // Nor does an app the person opens go without: put off, it is a failed launch (5 in 20 on APK 623, with
       // nothing left that might go).
       // And it asks for no more swap-outs then: five in turn refused, each after 0.4 s, and its 3 s were gone
