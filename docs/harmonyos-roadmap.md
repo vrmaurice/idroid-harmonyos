@@ -299,6 +299,38 @@ Since 2026-12-25 (APKs 639 to 650, with upstream's Vulkan adapter #1550, #2049, 
 - **Speed.** Scrolling Settings ran at 5 pictures a second: one Core Animation kernel, `variable_blur_copy_base_mip_compute`,
   took 155 of a frame's 195 ms. With `CA_DISABLE_COMPUTE_COPY_BASE_MIP` and `CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR` a frame takes
   about 15 ms and scrolling reaches 45 a second. The CPU gives about 25, without the glass effects.
+- **Smoother (655).** metal2vulkan ended and began a full-screen pass again before each draw that reads the picture under it,
+  storing and loading the whole screen (for an Adreno 750, which shows black edges without). The Maleoon draws the same
+  corners and glass without the restart: 0 interrupted full-screen passes instead of 1357 of the traced ones. That alone gave about 1.6 ms
+  a picture, and no clear gain in rate. With it the 60 Hz limit of weak GPUs could go: at 120 Hz Settings scrolls at 51 to 56
+  pictures a second (medians of 4 starts), at 60 Hz 43 and 47, before both changes 40 to 44. Home Screen swipes reach 77. App
+  openings are still often under 20. The phone's screen was seen at 90 Hz in a scroll. Battery use not measured.
+- 655, 4 starts: 15 of 16 apps opened. In the 16th iOS had not drawn the Home Screen yet when it was tapped (80 s; SpringBoard waited 22 s
+  for mobileactivationd and 11 s for bluetoothd). 648 and 650 have such starts too (122 and 93 s).
+- **Search** (657). It stayed a blurred Home Screen: Spotlight gives its slot up once an app has opened, may then only take a free one,
+  and was refused 278 times in 24 s (650 too). SpringBoard asks for it about twice a second in the background and 8 to 12 times
+  while Search is pulled down, so 4 requests in 0.4 s now count as the person's (`note_search_asked`): it opens as an app does and
+  keeps its slot until an app is opened, 2 minutes at most. Hidden apps (`…Service`) no longer count as opened: StickerPickerService
+  ended Search. Of 8 pulls 7 opened, the field mostly after 1 to 4 s; in the 8th Spotlight ran but the Home Screen stayed. Another, on 656,
+  was not seen by SpringBoard, busy with wifid.
+- 657, 4 starts: 14 of 16 apps opened. The 2 were tapped before the Home Screen was drawn (95 s; SpringBoard's main thread waited 33 s
+  for bluetoothd). Such a start came about once in 4 or 5 on 648 to 657.
+- **Keyboard** (666). A tap on Settings' search field froze Settings in every start: the app waits for InputUI, InputUI for kbd, and kbd was
+  refused a slot each time. kbd now gets one as manageddeviced does (`kLaunchPrograms`), and both keep what they ask while a keyboard is up.
+  3 of 3 starts: the keyboard after 4 to 8 s. Older than these APKs, and not seen before because no test typed.
+- **Slow starts** (668). bluetoothd is left out on phones with a process cap: there is no Bluetooth chip, it only says so, and
+  SpringBoard's main thread waited up to 47 s for that. The Home Screen's icons came after 41, 42 and 47 s without it, 50, 58 and 65 s with it (same
+  code, 3 starts each); 668: 34 to 42 s in 4 starts, 16 of 16 apps opened. Settings shows the Bluetooth switch greyed out. audiomxd's
+  Bluetooth plug-in goes with it (`setBluetoothAudioPlugin`): it asked for the missing service without a pause, launchd at 79% of a core.
+- **Keyboard after a timer** (669 to 671). InputUI and the wallpaper are swapped out as a timer is due, and stayed out until the next app opened, 50 to
+  58 s in 4 starts of 4 on 666 and 668. RunningBoard gave InputUI up in 3 of them, and in one again every 20 to 30 s to the end of the log. Now the speaker's
+  link tells when the alarm sounds (`note_speaker_sound`): both may come back once it has for 2 s, the alarm is over 4 s after its sound ends rather
+  than after a minute, and InputUI given up a second time is ended, to start afresh. 5 timers on 669 and 670: all rang, no watchdog, the
+  keyboard 3 to 4 s after a tap. InputUI came back while the timer rang in 1 of 3 on 670, otherwise 5 to 8 s after its sound ended.
+  2 timers left to ring for over 70 s on 671: the same, though InputUI was out for 96 s in one. No start needed its second watchdog, so
+  that part is untested.
+- Seen, not looked into: an app opened while a timer rings (669: no keyboard within 40 s in 2 of 3, Settings waited 30 s for wifid in one), and
+  Notes opened right after typing (1 of 3 not there after 12 s, RunningBoard's watchdog in 2 of 3).
 - `CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR` and `CA_DISABLE_LUMA_COMPUTE` together make backboardd fault as an app opens
   (4 runs of 5). Neither is set.
 - **Starts.** 5 starts with Settings, Notes, Clock and Photos: Home in 26 to 59 s. 648 opened 15 of 20 apps, 650 19 of 20 (638, on
@@ -317,6 +349,9 @@ To do:
       Not yet tried on the phone.
 - [x] Bring the work from the scratch worktree to this branch (upstream's five commits, then ours).
 - [ ] Account for gpu-host's slot in the process budget.
+- [x] Give Spotlight a slot when Search is pulled down.
+- [ ] Stop SpringBoard's endless retries of WidgetRenderer (over 400 in a 4-minute start).
+- [x] Slow starts: SpringBoard's main thread waited up to 47 s for bluetoothd before the Home Screen is drawn. Left out (668).
 - [ ] Test: GPU tests on the phone, 3 boots to the Home Screen on the GPU, must-work apps drawn correctly,
       frame-rate comparison with the CPU path.
 
@@ -407,6 +442,11 @@ Done when Goal 2 holds.
 
 ## Log
 
+- 2026-12-25: APKs 669 to 671 on the phone: the keyboard works after a timer has rung, 7 of 7 (Milestone 2).
+- 2026-12-25: APKs 658 to 668 on the phone: the keyboard comes up in Settings (3 of 3 starts on 666), and the Home Screen's icons after 34 to 42 s
+  (668, 4 starts) with bluetoothd left out (Milestone 2).
+- 2026-12-25: APKs 656 and 657 on the phone: Search opens after apps have been used, 7 of 8 pulls (Milestone 2).
+- 2026-12-25: APKs 651 to 655 on the phone: Settings scrolls at 51 to 56 pictures a second instead of 40 to 44 (Milestone 2).
 - 2026-12-25: APKs 639 to 650 on the phone: iOS draws on the GPU (Milestone 2). Settings scrolls at up to 45 pictures a second,
   25 on the CPU. A swapped-out program that is waited for is no longer forgotten: 19 of 20 app launches on 650.
 - 2026-12-25: APKs 630 to 638 on the phone: the boot is not shorter (638: median 49 s of 5 starts, 629: 50 s of 12). What

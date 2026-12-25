@@ -64,7 +64,7 @@ DroiTong with Android 16 / API 36, Linux 6.6.98.
 | Display, touch, audio, volume | Up: real iOS boot logo and Home Screen on the phone's display. |
 | Home Screen | **Reached.** |
 | Opening apps | **Partial.** Settings and Clock opened. In a run of five apps (Settings, Notes, Clock, Calendar, Photos) only Clock opened: the others hit RunningBoard's 20 s scene-create watchdog while their services waited for a process slot. |
-| Hardware graphics | Works on the Maleoon 920: iOS's whole screen, up to about 45 frames a second in Settings. In 5 starts 19 of 20 app launches succeeded. |
+| Hardware graphics | Works on the Maleoon 920: iOS's whole screen, about 50 frames a second when scrolling Settings, fewer as apps open. In 8 starts 29 of 32 app launches succeeded. |
 | Other HarmonyOS devices | Untested. |
 
 ## What has been done
