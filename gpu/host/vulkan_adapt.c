@@ -48,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "spirv_int64.h"
 #include "vulkan_adapt.h"
 
 // ---- small things ----
@@ -238,6 +239,7 @@ typedef struct Physical {
     int adapted;
     int int64;                 // shaderInt64 reported for the driver, which does not report it
     int strip_dyn_index_caps;  // strip OpCapability *ArrayDynamicIndexing (28..31) in SPIR-V
+    int lower_int64;           // 64-bit integers in SPIR-V as pairs of 32-bit ones (spirv_int64.h)
     int np_interp_offset;      // lower InterpolateAtOffset of NoPerspective inputs in SPIR-V
     // The device extensions the driver lists.
     VkExtensionProperties* exts;
@@ -2146,6 +2148,21 @@ none:
     return NULL;
 }
 
+// `*code` (0: `info`'s) in place of itself without 64-bit integers, for a driver that compiles none.
+static void lower_int64_code(const VkShaderModuleCreateInfo* info, uint32_t** code, size_t* words) {
+    static _Atomic unsigned said;
+    const char* why = NULL;
+    size_t n = 0;
+    uint32_t* lowered = lower_int64_spirv(*code ? *code : info->pCode, *code ? *words : info->codeSize / 4, &n, &why);
+    if (lowered) {
+        free(*code);
+        *code = lowered;
+        *words = n;
+    } else if (why && atomic_fetch_add(&said, 1) < 32) {
+        say("a shader keeps its 64-bit integers, which this driver refuses: %s (%zu)", why, n);
+    }
+}
+
 static VkResult VKAPI_CALL CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo* info,
                                               const VkAllocationCallbacks* a, VkShaderModule* out) {
     Device* d = device_of(dev);
@@ -2156,6 +2173,7 @@ static VkResult VKAPI_CALL CreateShaderModule(VkDevice dev, const VkShaderModule
     } else if (info && info->pCode && (info->codeSize & 3) == 0) {
         if (d->physical->strip_dyn_index_caps)
             code = strip_dyn_index_caps_spirv(info->pCode, info->codeSize / 4, &words);
+        if (d->physical->lower_int64) lower_int64_code(info, &code, &words);
         if (d->physical->np_interp_offset) {
             size_t lowered_words = 0;
             uint32_t* lowered = lower_np_interpolate_at_offset(code ? code : info->pCode,
@@ -2214,11 +2232,15 @@ static int verified_arm_int64_driver(const VkPhysicalDeviceProperties* props) {
 // four OpCapability *ArrayDynamicIndexing words (28..31) while compiling and running the
 // same shaders cleanly once those capability declarations are omitted.
 // Its InterpolateAtOffset of NoPerspective inputs is lowered (lower_np_interpolate_at_offset).
-static int verified_maleoon_driver(const VkPhysicalDeviceProperties* props) {
-    return props->vendorID == 0x19e5 /* Huawei/HiSilicon */ &&
-           strcmp(props->deviceName, "Maleoon 920") == 0 &&
-           props->driverVersion == 0xfc9172c4u;
+static int maleoon_920(const VkPhysicalDeviceProperties* props) {
+    return props->vendorID == 0x19e5 /* Huawei/HiSilicon */ && strcmp(props->deviceName, "Maleoon 920") == 0;
 }
+static int verified_maleoon_driver(const VkPhysicalDeviceProperties* props) {
+    return maleoon_920(props) && props->driverVersion == 0xfc9172c4u;
+}
+// Its other drivers (0xb910b669, HarmonyOS's own on the Kirin 9020) may refuse 64-bit integers
+// ("SPV01: Unsupported capability (11)"): they are given shaders without (spirv_int64.h), and
+// what the verified one needs besides.
 
 // The adapter relies on Vulkan 1.1 core queries. Leave newer APIs and other variants alone.
 static int adaptable_api(uint32_t api) {
@@ -2239,14 +2261,23 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     in->EnumerateDeviceExtensionProperties(pd, NULL, &p->next, p->exts);
     p->adapted = enabled() && adaptable_api(p->api);
     if (p->adapted) __atomic_store_n(&in->has_adapted, 1, __ATOMIC_RELEASE);
-    const int maleoon = enabled() && verified_maleoon_driver(&props);
+    if (enabled())
+        say("device %s vendor 0x%x id 0x%x driver 0x%x Vulkan %u.%u.%u%s", props.deviceName,
+            props.vendorID, props.deviceID, props.driverVersion, VK_API_VERSION_MAJOR(p->api),
+            VK_API_VERSION_MINOR(p->api), VK_API_VERSION_PATCH(p->api),
+            maleoon_920(&props) && !verified_maleoon_driver(&props) ? " (not the verified driver 0xfc9172c4)" : "");
+    const int maleoon = enabled() && maleoon_920(&props);
     if ((p->adapted && verified_arm_int64_driver(&props)) || maleoon) {
         VkPhysicalDeviceFeatures f;
         PFN_vkGetPhysicalDeviceFeatures get =
             (PFN_vkGetPhysicalDeviceFeatures)in->gipa(in->handle, "vkGetPhysicalDeviceFeatures");
         get(pd, &f);
         p->int64 = !f.shaderInt64;
-        if (p->int64)
+        p->lower_int64 = p->int64 && maleoon && !verified_maleoon_driver(&props);
+        if (p->lower_int64)
+            say("shaderInt64 reported: %s driver 0x%x has none, and is given shaders without",
+                props.deviceName, props.driverVersion);
+        else if (p->int64)
             say("shaderInt64 reported: verified %s driver 0x%x runs 64-bit integers it does not report",
                 props.deviceName, props.driverVersion);
     }
@@ -3060,7 +3091,7 @@ static int instance_has_adapted(Instance* in) {
                 VkPhysicalDeviceProperties props;
                 in->GetPhysicalDeviceProperties(pds[i], &props);
                 if (adaptable_api(props.apiVersion)) found = 1;
-                if (verified_maleoon_driver(&props))
+                if (maleoon_920(&props))
                     __atomic_store_n(&in->has_maleoon_caps, 1, __ATOMIC_RELEASE);
             }
             free(pds);

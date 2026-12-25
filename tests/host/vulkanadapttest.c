@@ -276,7 +276,51 @@ static VkResult VKAPI_CALL stub_enum_dev_exts(VkPhysicalDevice pd, const char* l
     return VK_SUCCESS;
 }
 
+// A module with a 64-bit addition made a physical storage buffer pointer, or (`divide`) a division.
+static size_t int64_module(uint32_t* m, int divide) {
+    const uint32_t words[] = {
+        0x07230203, 0x00010500, 0, 20, 0,
+        2 << 16 | 17, 1, 2 << 16 | 17, 11, 2 << 16 | 17, 5347,                 // Shader, Int64, PhysicalStorageBufferAddresses
+        3 << 16 | 14, 5348, 1,                                                 // PhysicalStorageBuffer64 GLSL450
+        4 << 16 | 71, 14, 4470, 0,                                             // %14 NoUnsignedWrap (as if with an operand)
+        2 << 16 | 19, 1, 3 << 16 | 33, 2, 1,                                   // void, void()
+        4 << 16 | 21, 3, 32, 0, 4 << 16 | 21, 4, 64, 0,                        // uint, ulong
+        4 << 16 | 32, 5, 5349, 3,                                              // uint* in a physical storage buffer
+        5 << 16 | 43, 4, 6, 0xffffffff, 7, 5 << 16 | 43, 4, 7, 1, 0,           // 0x7ffffffff, 1
+        5 << 16 | 54, 1, 10, 0, 2, 2 << 16 | 248, 11,
+        5 << 16 | (divide ? 134 : 128), 4, 14, 6, 7, 4 << 16 | 120, 5, 15, 14, // the sum, as a pointer
+        1 << 16 | 253, 1 << 16 | 56};
+    memcpy(m, words, sizeof words);
+    return sizeof words / 4;
+}
+
+static void test_int64(void) {
+    uint32_t m[128];
+    const char* why;
+    size_t n = 0, words = int64_module(m, 0);
+    uint32_t* out = lower_int64_spirv(m, words, &n, &why);
+    assert(out && !why && out[3] >= m[3]);
+    int pointer = 0, pairs = 0;
+    for (size_t i = 5; i < n; i += out[i] >> 16) {
+        const uint32_t op = out[i] & 0xffff;
+        assert(out[i] >> 16 && i + (out[i] >> 16) <= n);
+        assert(!(op == 17 && out[i + 1] == 11));   // OpCapability Int64
+        assert(!(op == 21 && out[i + 2] == 64));   // OpTypeInt 64
+        assert(op != 120 && op != 71);             // OpConvertUToPtr; the wrap decoration
+        pairs += op == 23 && out[i + 3] == 2;      // OpTypeVector %uint 2, once
+        pointer += op == 124 && out[i + 1] == 5 && out[i + 2] == 15 && out[i + 3] == 14;
+    }
+    assert(pointer == 1 && pairs == 1);
+    free(out);
+    words = int64_module(m, 1);
+    assert(!lower_int64_spirv(m, words, &n, &why) && why && n == 134);  // OpUDiv
+    m[8] = 1;  // no Int64: nothing to do
+    assert(!lower_int64_spirv(m, words, &n, &why) && !why);
+    puts("Vulkan adapter: 64-bit integers as pairs passed");
+}
+
 int main(void) {
+    test_int64();
     repeated_draws();
     submissions();
     puts("Vulkan adapter: repeated draws, state reset and submission batches passed");
