@@ -2082,6 +2082,31 @@ func TestConstrainedProcsPrune(t *testing.T) {
 	}
 }
 
+func TestDropServiceBundles(t *testing.T) {
+	service := func(id string) any {
+		return map[string]any{"_infoPlist": map[string]any{"CFBundleIdentifier": id}}
+	}
+	doc := map[string]any{"SystemLibraryTreeState": map[string]any{
+		"/F/One": map[string]any{"_serviceBundles": []any{service("a")}, "x": 1},
+		"/F/Two": map[string]any{"_serviceBundles": []any{service("b"), service("a"), service("c")}},
+		"/F/Three": map[string]any{"x": 1},
+	}}
+	if got := dropServiceBundles(doc, []string{"a", "z", "c"}); !reflect.DeepEqual(got, []string{"z"}) {
+		t.Fatalf("not found: %v", got)
+	}
+	want := map[string]any{"SystemLibraryTreeState": map[string]any{
+		"/F/One":   map[string]any{"x": 1},
+		"/F/Two":   map[string]any{"_serviceBundles": []any{service("b")}},
+		"/F/Three": map[string]any{"x": 1},
+	}}
+	if !reflect.DeepEqual(doc, want) {
+		t.Fatalf("left: %v", doc)
+	}
+	if got := dropServiceBundles(map[string]any{}, []string{"a"}); !reflect.DeepEqual(got, []string{"a"}) {
+		t.Fatalf("an empty cache: %v", got)
+	}
+}
+
 func TestPlacesOf(t *testing.T) {
 	doc := map[string]any{
 		"LaunchDaemons": map[string]any{"a.plist": map[string]any{"Label": "com.x"}},

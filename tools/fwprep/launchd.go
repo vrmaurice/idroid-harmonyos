@@ -5,9 +5,11 @@ package main
 import (
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/blacktop/go-plist"
@@ -434,7 +436,6 @@ var launchdConstrainedDisabledLabels = []string{
 	// Next to nanoregistryd (above) it never had a slot, and the Clock's timers work without it.
 	"com.apple.nanoregistrylaunchd",
 	"com.apple.dasd",
-	"com.apple.BookDataStore",
 	"com.apple.geod",
 	"com.apple.locationd",
 	"com.apple.timed",
@@ -449,7 +450,9 @@ var launchdConstrainedDisabledLabels = []string{
 	// 29-slot host never has room for them: launchd then spends its time on spawns the process
 	// budget turns down (seen: each refused every few seconds for minutes), and SpringBoard
 	// waits on launchd behind them. None is on the Home Screen's path. Not here, though they churn
-	// as much: bluetoothd, wifid, WirelessRadioManager, biometrickitd and
+	// as much: bluetoothd, wifid, WirelessRadioManager, biometrickitd (Face ID: without it the Home
+	// Screen came 18 s sooner, and SpringBoard's main thread then stood still for good in BiometricKit,
+	// waiting for a lock, at the first app opened; a phone, 2 boots of 2) and
 	// mobileactivationd (see launchdDisabledLabels), mDNSResponder (idroid-dns resolves
 	// through it), accountsd (SpringBoard asks it before the Home Screen) and siriactionsd
 	// (without it every Control widget's extension stops at each boot). Loses, here: the
@@ -458,17 +461,14 @@ var launchdConstrainedDisabledLabels = []string{
 	"com.apple.nsurlsessiond",
 	"com.apple.nehelper",
 	"com.apple.localizationswitcherd",
-	"com.apple.audio.AudioConverterService",
-	"com.apple.PerfPowerTelemetryClientRegistrationService",
 	"com.apple.duetexpertd",
 	// Asked for again and again while an app opens, each wanting a slot the app's own services
 	// need (a phone, 15 minutes: 26, 25, 17 refused spawns and kills each), with nothing to do
-	// here: Find My's Bluetooth beaconing (no Bluetooth radio), captive Wi-Fi portal checks and
-	// Wi-Fi cloud assets (no Wi-Fi radio: idroid's network is the host's), enterprise single
+	// here: Find My's Bluetooth beaconing (no Bluetooth radio), captive Wi-Fi portal checks
+	// (no Wi-Fi radio: idroid's network is the host's), enterprise single
 	// sign-on extensions (none installed). With these gone a lookup fails at once.
 	"com.apple.findmy.findmybeaconingd",
 	"com.apple.captiveagent",
-	"com.apple.wifi.WiFiCloudAssetsXPCService",
 	"com.apple.AppSSODaemon",
 	// Battery statistics (PowerLog). SpringBoard, runningboardd and chronod ask it in a synchronous
 	// request, so with no slot for it they stood still behind it: runningboardd, which starts the
@@ -488,7 +488,11 @@ var launchdConstrainedDisabledLabels = []string{
 //
 // And what an app asks as it opens: fontservicesd was put off just after the tap in 24 launches of 48, and
 // Settings, with it and iconservicesagent put off, showed nothing for 22 s.
+//
+// And two the boot waits for on SpringBoard's main thread, 6 to 10 s each time one had been ended for room a
+// moment before: audiomxd (liveactivitiesd asks it as it starts) and MobileGestaltHelper.
 var launchdConstrainedRetryLabels = map[string]bool{
+	"com.apple.audiomxd":                       true,
 	"com.apple.biometrickitd.pearl":            true,
 	"com.apple.containermanagerd.system":       true,
 	"com.apple.fontservicesd":                  true,
@@ -498,11 +502,61 @@ var launchdConstrainedRetryLabels = map[string]bool{
 	"com.apple.liveactivitiesd":                true,
 	"com.apple.mediaparserd":                   true,
 	"com.apple.mediaplaybackd":                 true,
+	"com.apple.mobilegestalt.xpc":              true,
 }
 
 const launchdConstrainedRetrySeconds = 2
 
-const launchdConstrainedStampSuffix = "constrained-v14\n"
+// XPC services inside frameworks that capped hosts go without. The job cache does not have them among its
+// jobs but with their framework (SystemLibraryTreeState, _serviceBundles). Taken out there, a request
+// fails at once. With only the bundle gone from the disk launchd still knows the service, and the request
+// waits for good: chronod for this one, SpringBoard for chronod, and the boot stayed at the Apple logo.
+//
+//	com.apple.PerfPowerTelemetryClientRegistrationService: battery statistics (PowerLog) again.
+//	SpringBoard, backboardd as it draws, chronod and mediaplaybackd ask it in synchronous requests. It
+//	had one of the 29 slots for three quarters of the boot, and put out for room it had them stand still
+//	until it was back (131 s once, the screen frozen).
+//	com.apple.wifi.WiFiCloudAssetsXPCService: wifid's cloud assets (no Wi-Fi radio here).
+var launchdConstrainedDisabledServices = []string{
+	"com.apple.PerfPowerTelemetryClientRegistrationService",
+	"com.apple.wifi.WiFiCloudAssetsXPCService",
+}
+
+// dropServiceBundles takes the XPC services with these identifiers out of the job cache's frameworks, and
+// returns those it did not find.
+func dropServiceBundles(doc map[string]any, ids []string) []string {
+	missing := map[string]bool{}
+	for _, id := range ids {
+		missing[id] = true
+	}
+	drop := maps.Clone(missing)
+	frameworks, _ := doc["SystemLibraryTreeState"].(map[string]any)
+	for _, raw := range frameworks {
+		fw, _ := raw.(map[string]any)
+		bundles, _ := fw["_serviceBundles"].([]any)
+		var keep []any
+		for _, b := range bundles {
+			bundle, _ := b.(map[string]any)
+			info, _ := bundle["_infoPlist"].(map[string]any)
+			if id, _ := info["CFBundleIdentifier"].(string); drop[id] {
+				delete(missing, id)
+				continue
+			}
+			keep = append(keep, b)
+		}
+		if len(keep) == len(bundles) {
+			continue
+		}
+		if len(keep) == 0 {
+			delete(fw, "_serviceBundles")
+		} else {
+			fw["_serviceBundles"] = keep
+		}
+	}
+	return slices.Sorted(maps.Keys(missing))
+}
+
+const launchdConstrainedStampSuffix = "constrained-v22\n"
 
 func launchdPruneStamp(constrainedProcs bool) string {
 	if constrainedProcs {
@@ -579,6 +633,9 @@ func pruneLaunchdCacheFor(root string, constrainedProcs bool) error {
 	if constrainedProcs && !watch {
 		reportUnprunable(doc, launchdConstrainedDisabledLabels)
 		reportRetryLabels(doc)
+		for _, id := range dropServiceBundles(doc, launchdConstrainedDisabledServices) {
+			fmt.Fprintf(os.Stderr, "fwprep: no framework in the job cache has %s, still enabled if there is one\n", id)
+		}
 	}
 	pruneLaunchdDocWithMode(doc, watch, constrainedProcs)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
