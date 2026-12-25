@@ -14,8 +14,8 @@ The only exception is a regression that stops iOS booting.
    10 times in a row. Going through the whole list twice works without restarting iOS.
 2. **Better performance.** Apps open in about half of today's time. Switching back to an app that is already
    open takes ≤ 2 s. Scrolling and animation are visibly smoother.
-3. **Faster boot.** Targets are set after profiling (Milestone 1), roughly: Apple logo ≤ 60 s, Home Screen ≤ 2½ min.
-   Today the logo appears after about 2½ min and the Home Screen after about 4½ min.
+3. **Faster boot.** First target, Home Screen ≤ 2½ min, met: about 50 s (median; 28 to 85 s on 629, 31 to 56 s on 638).
+   The next one is not set.
 
 ## Fixed limits (not worked around)
 
@@ -261,14 +261,18 @@ To do:
 - [ ] launchd takes 512 to 8192 of the ordinary signed-pointer faults a boot (a signal each), as its branch sites are never
       rewritten. `vm::write_code(..., keep=true)` now lets it rewrite them without making every spawn map the cache again.
       Not tried for the healthy case.
-- [ ] A service whose message is marked only after launchd was put off waits for the next try: 6 to 18 times a boot, 10 s
-      each (wifid, audiomxd, iconservicesagent, linkd, assistantd; logs of 572 to 575). Perhaps a shorter ThrottleInterval
-      for those few.
-- [ ] The boot still needs more services than there are slots (about 14 for the 7 that are not taken for good).
-- [ ] Three services on fwprep's constrained disabled list still run: AudioConverterService,
-      PerfPowerTelemetryClientRegistrationService and WiFiCloudAssetsXPCService (121 deferred spawns in the 9-minute log
-      of APK 557). The list only removes LaunchDaemons, and these look like XPC services inside frameworks. Confirmed by
-      `fwprep job` (files/fwprep-job.log): the job cache does not name them at all, nor BookDataStore.
+- [x] A service whose message is marked only after launchd was put off waits for the next try: 6 to 18 times a boot, 10 s
+      each (wifid, audiomxd, iconservicesagent, linkd, assistantd; logs of 572 to 575). Those few are tried again after 2 s
+      (`launchdConstrainedRetryLabels`), since 638 audiomxd and MobileGestaltHelper too.
+- [ ] The boot still needs more services than there are slots (about 14 for the 7 that are not taken for good). In 638's five
+      starts SpringBoard's main thread stood still for 13 to 36 s before the Home Screen, most of it for chronod, audiomxd
+      (itself waiting for MobileGestaltHelper) and mobileactivationd.
+- [x] PerfPowerTelemetryClientRegistrationService and WiFiCloudAssetsXPCService ran although fwprep's constrained list
+      disabled them: they are XPC services inside frameworks, which the job cache lists by their bundles. fwprep now takes
+      those out (`launchdConstrainedDisabledServices`). Moving the bundle on disk instead makes requests wait for good (630).
+- [x] Face ID's service (biometrickitd) can't be left out to save time. The Home Screen came about 18 s sooner (633 to 637,
+      medians 31 to 35 s), but at the first app opened SpringBoard's main thread stood still for good in BiometricKit
+      (636: 2 starts of 2). 638 has it back: 20 of 20 app launches in 5 starts, and the old boot time (median 49 s, 629: 50 s).
 - [x] Profile logo → Home Screen: which daemons SpringBoard waits on, and for how long (`kDefaultBoot` in `kernel/proc.cpp`).
 - [ ] Disable more daemons the Home Screen and must-work apps don't need (fwprep `launchdConstrainedDisabledLabels`).
       Start with the top churners in the shed counts.
@@ -283,23 +287,35 @@ Done when 3 boots in a row meet the targets.
 
 ## Milestone 2 — GPU rendering (gated on the first check)
 
-What we know (attempt of 2026-12-20, APK 551, branch `scratch/upstream-gpu`):
-- Maleoon 920, Vulkan 1.3. The driver has no `shaderInt64`, and its compiler rejects `OpCapability Int64`
-  ("SPV01: Unsupported capability (11)").
-- 6 pipelines were rejected (10 errors). The rest of the UI went through the GPU.
-- Boot then sat on the logo for more than 7 min. chronod's GPU completions never came (aborted with 0xe00002eb), and
-  SpringBoard was stuck in a CoreBrightness/backlight lookup.
-- metal2vulkan already strips 64-bit integers that aren't used (`crates/metal2vulkan/src/spirv/dead.rs`).
-- gpu-host is one more process, so it takes one of the 29 slots.
+Since 2026-12-25 (APKs 639 to 650, with upstream's Vulkan adapter #1550, #2049, #2676,
+#3440 and #3666) iOS's whole screen draws on the Maleoon 920. What it took:
+- **64-bit integers.** The driver (0xb910b669, Vulkan 1.3.309) has none and refuses shaders that declare them. Nearly all of
+  theirs are buffer addresses. `gpu/host/spirv_int64.h`, called by the adapter, rewrites each as two 32-bit ones (SPIR-V 1.5
+  makes such a pair a pointer by a bitcast). 112 of 112 of the Mac's system shaders are valid afterwards, 32 operations give
+  the same results on 2,576 pairs of numbers, and the phone refuses no pipeline (2026-12-20: 6).
+- **The screen.** AnCo shows nothing of an app's `ASurfaceControl` layer, though it takes its transactions and gives its
+  buffers back: the pictures were right and the screen black. The panel's view draws the buffers itself there
+  (`DisplayLink.canvas`).
+- **Speed.** Scrolling Settings ran at 5 pictures a second: one Core Animation kernel, `variable_blur_copy_base_mip_compute`,
+  took 155 of a frame's 195 ms. With `CA_DISABLE_COMPUTE_COPY_BASE_MIP` and `CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR` a frame takes
+  about 15 ms and scrolling reaches 45 a second. The CPU gives about 25, without the glass effects.
+- `CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR` and `CA_DISABLE_LUMA_COMPUTE` together make backboardd fault as an app opens
+  (4 runs of 5). Neither is set.
+- **Starts.** 5 starts with Settings, Notes, Clock and Photos: Home in 26 to 59 s. 648 opened 15 of 20 apps, 650 19 of 20 (638, on
+  the CPU: 20 of 20). In 648's worst start SpringBoard's main thread waited 47 s for bluetoothd, which waited for liveactivitiesd,
+  swapped out: 30 s after SpringBoard's last message the budget no longer asked for it. 650 asks until it is back, and after 8 tries
+  lets it take the place of a program that answers nobody (`take_restore_place`). The CPU build has the same waits (up to 93 s).
+  Timers on 650: 3 of 3 rang, 3, 4 and 16 s late.
+- 0xe00002eb, taken for lost completions in 2026-12-20's boot, is the wait of a process that is being ended (chronod, by the
+  process budget). It is no GPU failure, so what held that boot on the logo is not known.
 
 To do:
-- [ ] **Gate:** dump the 6 rejected shaders and list what their 64-bit integer uses are for (addresses vs.
-      sizes and indices). If they're addresses, check whether metal2vulkan can avoid
-      `PhysicalStorageBuffer64` addressing on this driver. Then decide go or no-go.
-- [ ] Add a metal2vulkan pass that rewrites live 64-bit integer operations as pairs of 32-bit ones, as a
-      `gpu/patches/metal2vulkan` patch.
-- [ ] Find why chronod's GPU completions never arrived.
-- [ ] Fall back to CPU rendering automatically when the GPU path fails, so boot never gets stuck.
+- [x] **Gate:** what the rejected shaders' 64-bit integers are for: addresses. Go.
+- [x] Rewrite live 64-bit integer operations as pairs of 32-bit ones (in the adapter, not metal2vulkan).
+- [x] Find why chronod's GPU completions never arrived.
+- [x] Fall back to CPU rendering automatically: after 2 boots in a row that never reached the Home Screen (`gpu-unfinished`).
+      Not yet tried on the phone.
+- [x] Bring the work from the scratch worktree to this branch (upstream's five commits, then ours).
 - [ ] Account for gpu-host's slot in the process budget.
 - [ ] Test: GPU tests on the phone, 3 boots to the Home Screen on the GPU, must-work apps drawn correctly,
       frame-rate comparison with the CPU path.
@@ -391,6 +407,10 @@ Done when Goal 2 holds.
 
 ## Log
 
+- 2026-12-25: APKs 639 to 650 on the phone: iOS draws on the GPU (Milestone 2). Settings scrolls at up to 45 pictures a second,
+  25 on the CPU. A swapped-out program that is waited for is no longer forgotten: 19 of 20 app launches on 650.
+- 2026-12-25: APKs 630 to 638 on the phone: the boot is not shorter (638: median 49 s of 5 starts, 629: 50 s of 12). What
+  saved time was leaving out Face ID's service, which freezes the first app opened. 638: 20 of 20 app launches.
 - 2026-12-24: APKs 622 to 629 on the phone: 32 of 32 app launches and 4 of 4 timers on 629. Two causes found: a message lost while a
   program is swapped out (a silent timer), and backboardd waiting for PowerLog's swapped-out service (a frozen screen).
 - 2026-12-24: APK 621 on the phone: what was swapped in again is no longer killed for room, manageddeviced never; 19 of 20 app

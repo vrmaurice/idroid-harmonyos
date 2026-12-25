@@ -43,7 +43,7 @@ iDroid's assumptions:
 | **System call trapping** | The container's seccomp policy refuses `SECCOMP_RET_TRAP`. | Guest `svc #0x80` instructions are rewritten at load time to a `UDF` that traps through `SIGILL` into the same dispatcher. |
 | **Pointer authentication** | Kirin 9020 has `FEAT_FPAC` without `FEAT_FPACCOMBINE`, and the PAC keys cannot be turned off. Failed `AUT*` instructions trap, and `BLRAA`/`RETAA` on unsigned pointers poison the PC. | `fwprep` turns the HINT-space PAC instructions into `NOP`s, `ikernel` emulates the rest on `SIGILL`, and poisoned instruction fetches from untouched binaries (`libcorecrypto`, so FIPS self-tests pass) are recovered. |
 | **Mach fileports** | `recvmsg(MSG_PEEK)` drops `SCM_RIGHTS` file descriptors. | Receive and re-enqueue the descriptor atomically instead of peeking. |
-| **GPU** | Maleoon 920 exposes Vulkan 1.3 but not `shaderInt64`, which `metal2vulkan` requires, and has no Mesa driver. | Hardware rendering is refused honestly and iOS draws on the CPU. |
+| **GPU** | Maleoon 920 exposes Vulkan 1.3 but not `shaderInt64`, which `metal2vulkan` requires, and has no Mesa driver. | The Vulkan adapter rewrites every shader's 64-bit integers as pairs of 32-bit ones, and the app draws the GPU's pictures into its own view, as the container shows no `ASurfaceControl` layer. A package built without the GPU parts draws on the CPU. |
 | **Surface throttling** | 90 Hz redraws of the boot screen flooded the container's compositor and froze the UI. | The boot overlay updates at 1 Hz, with live telemetry and a **Share logs** button. |
 
 Every one of these fallbacks is switched on by a capability probe at startup
@@ -64,7 +64,7 @@ DroiTong with Android 16 / API 36, Linux 6.6.98.
 | Display, touch, audio, volume | Up: real iOS boot logo and Home Screen on the phone's display. |
 | Home Screen | **Reached.** |
 | Opening apps | **Partial.** Settings and Clock opened. In a run of five apps (Settings, Notes, Clock, Calendar, Photos) only Clock opened: the others hit RunningBoard's 20 s scene-create watchdog while their services waited for a process slot. |
-| Hardware graphics | Not on this device (Maleoon 920). CPU rendering. |
+| Hardware graphics | Works on the Maleoon 920: iOS's whole screen, up to about 45 frames a second in Settings. In 5 starts 19 of 20 app launches succeeded. |
 | Other HarmonyOS devices | Untested. |
 
 ## What has been done
