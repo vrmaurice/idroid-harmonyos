@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrmaurice <maurice.vanrumbeke@outlook.com>
+Date: Fri, 25 Dec 2026 20:35:46 +0100
+Subject: [PATCH] Runtime: no pass restart before in-place reads on Maleoon
+
+Before a draw that reads the picture under it in place and is issued a
+triangle at a time, order_fetch_split ended the pass and began it again,
+which stores and loads the whole attachment. An Adreno 750 needs that: it
+shows black edges without. Huawei's Maleoon 920 draws the same rounded
+corners and glass with the barrier inside the pass alone, so devices with
+Huawei's PCI vendor id (0x19e5) keep the pass open. Of those, only the
+Maleoon 920 was tried.
+
+On iOS's screen no full-screen pass is interrupted any more (1357 in the
+trace before), about 1.6 ms less a picture.
+
+Upstream-Status: Pending
+Signed-off-by: vrmaurice <maurice.vanrumbeke@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs         | 8 ++++++++
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 4 ++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 11896ca6dd878cecac5b3f10bac586974ad62144..03755fc5926a4ef64dcedf684e30cf7312f242c3 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -272,6 +272,10 @@ pub(crate) struct Core {
+     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+     pub(crate) adreno_two_subpasses: bool,
++    /// Whether the barrier inside a pass is enough before a draw that fetches in place is issued
++    /// a triangle at a time, with no restart of the pass (`RenderCommandEncoder::order_fetch_split`):
++    /// Huawei's Maleoon 920 draws the same rounded corners without it.
++    pub(crate) orders_fetch_split: bool,
+     /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
+     /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
+@@ -959,6 +963,9 @@ impl Device {
+             let entries = unsafe { crate::dgc::Dgc::load(vk_instance, device.handle()) }?;
+             Some(crate::indirect::Indirect::new(entries, limits))
+         });
++        // Huawei's PCI vendor id: a HiSilicon Maleoon 920 is the one measured. Any other device
++        // without rasterization order keeps the restart an Adreno 750 needs.
++        let orders_fetch_split = properties.properties.vendor_id == 0x19e5;
+         let limits = &properties.properties.limits;
+         // The sampler arrays' two defaults count against the device's samplers too.
+         let sampler_cap = limits.max_sampler_allocation_count.saturating_sub(2);
+@@ -1051,6 +1058,7 @@ impl Device {
+             unified_memory,
+             fill_skips,
+             adreno_two_subpasses,
++            orders_fetch_split,
+             rebinds_arrays,
+             counters,
+             ticks,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index a814d2e154c2bd10072deb9acd6bc21ce7c33396..82e34505c5b6eb2e32a0c6ff3238d208768e9e9c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2924,6 +2924,10 @@ impl RenderCommandEncoder {
+         if self.drew {
+             self.shadowed.iter_mut().for_each(Shadowed::barrier);
+         }
++        // The barrier inside the pass orders each triangle's in-place reads without the restart.
++        if self.core.orders_fetch_split {
++            return Ok(());
++        }
+         self.ordered()
+     }
+ 

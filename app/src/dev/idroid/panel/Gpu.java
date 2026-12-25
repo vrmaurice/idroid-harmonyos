@@ -555,7 +555,9 @@ final class Gpu {
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
         // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
-        float allowed = allowedRate(c, small);
+        // HarmonyOS's own phones (the Maleoon 920) pass that floor's checks through the adapter but keep up:
+        // over the same Settings scroll, 52 frames a second at 120 Hz against 43 to 47 at 60.
+        float allowed = allowedRate(c, small && !dev.idroid.panel.compat.HostCapabilities.usesConstrainedProcessBudget(c));
         int limit = RefreshMode.current(c).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
