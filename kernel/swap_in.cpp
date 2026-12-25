@@ -280,6 +280,7 @@ struct Session {
   bool want = false;  // held: wanted now
   long long out_at = 0;
   long long retry_at = 0;  // held, no place: when to try again
+  long long wanted_at = 0;  // when it was first tried to bring it back
   int pair = -1;
   std::vector<FdInfo> infos;
   std::vector<int> fds;     // the process's descriptors, as received
@@ -663,7 +664,8 @@ void hold(Session* s) {
 // Brings a held process back. False: no place in the budget yet (it is tried again).
 bool bring_back(Session& s) {
   const long long t0 = mono_ms();
-  if (!proc::take_restore_place(s.h.pid, s.tries)) {
+  if (!s.tries) s.wanted_at = t0;
+  if (!proc::take_restore_place(s.h.pid, s.tries, t0 - s.wanted_at)) {
     if (++s.tries == 1) logf("ikernel: swapper: pid %d waits for a place in the process budget", s.h.pid);
     s.retry_at = t0 + 1000;
     return false;

@@ -216,10 +216,13 @@ const char kDefaultKeep[] =
 // again when SpringBoard asks, but when launchd's throttle for the job has run out (10 s for most):
 // asked for by some other daemon first and put off, each stopped the boot for the rest of that.
 const char kDefaultBoot[] =
-    "mobileactivationd,chronod,systemstatusd,PerfPowerServices,PerfPowerTelemetryClientRegistrationService,"
+    "mobileactivationd,chronod,systemstatusd,"
     "bluetoothd,biometrickitd,com.apple.biometrickitd.pearl,profiled,"
     // AppRestrictions asks these on a queue the main thread waits for (not seen as blocking).
     "installcoordinationd,manageddeviced,"
+    // chronod asks it, off its main thread, before it answers SpringBoard: put off every 3 s, it had the main
+    // thread stand still for 29 s.
+    "accountsd,"
     // Started for SpringBoard, it was ended 3 or 4 times a boot before it had answered: Home Screen at 74 to
     // 136 s (3 boots), at 35 to 89 s with it here (4 boots).
     "liveactivitiesd";
@@ -3558,7 +3561,7 @@ void give_restore_place();
 // place in the budget first, never the last one (a spawn at the hard cap would have none). With
 // none free it makes room as a spawn at the cap does (an idle daemon shed, never `keep_pid`, the
 // process being swapped), and waits up to 2 s for it to be reaped.
-bool take_restore_place(int32_t keep_pid, int tries) {
+bool take_restore_place(int32_t keep_pid, int tries, long long waited_ms) {
   if (!g) return false;
   if (g->max_procs > 0 && !ipc::serves_blocking(keep_pid)) {
     // The slots kept for an alarm that rings (see ensure_proc_budget_before_spawn): the keyboard and the
@@ -3606,7 +3609,9 @@ bool take_restore_place(int32_t keep_pid, int tries) {
   bool took = false;
   // Wanted by SpringBoard, backboardd or an app opening: room is made as for them.
   const int64_t vip_in = ipc::vip_in_ns(keep_pid);
-  const bool for_vip = vip_in > 0 && steady_now_ns() - vip_in < 30000000000LL;
+  // Until it is back: 30 s after the last message liveactivitiesd was no longer asked for, and came back 43 s
+  // later by chance, with SpringBoard's main thread behind it (through bluetoothd) for 47 s (APK 648).
+  const bool for_vip = vip_in > 0 && steady_now_ns() - vip_in < 30000000000LL + waited_ms * 1000000LL;
   // Or by one of the services those wait for (chronod asked PowerLog's, swapped out a second before,
   // and SpringBoard waited for chronod: 60 s without a place): as its start would, it takes one.
   // Or while an alarm rings (see ensure_proc_budget_before_spawn): ClockAngel, swapped out just before a
@@ -3617,12 +3622,15 @@ bool take_restore_place(int32_t keep_pid, int tries) {
   // Once the first app has opened, what those wait for makes room as an app does: manageddeviced at once, as its
   // start would, any other after 3 s. Swapped out rather than ended, manageddeviced had no place for 15 s after a
   // tap in the mean, and 97 s at worst (APKs 621 to 625).
+  // Before that, after 8 tries: nothing was to be shed for liveactivitiesd above, as every other program had
+  // messages waiting.
   bool launch = false, screen = false;
   {
     shm::Hold h(g->lock);
     rings = alarm_rings_locked(steady_now_ns());
     if (const Proc* q = by_pid(keep_pid); q && for_vip) {
-      launch = !booting() && !rings && (tries >= 3 || in_name_list(kLaunchPrograms, base_name(q->path)));
+      launch = !rings && (booting() ? tries >= 8
+                                    : tries >= 3 || in_name_list(kLaunchPrograms, base_name(q->path)));
       screen = in_name_list(kScreenPrograms, base_name(q->path));
     }
     const bool shown = rings && alarm_shown_locked(steady_now_ns());
